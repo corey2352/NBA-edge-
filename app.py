@@ -98,25 +98,18 @@ def fetch_odds(key: str):
 NAV = ["Today", "Players", "Matchups", "Injuries", "Scenarios", "Results", "Settings", "Slip checker"]
 if st.session_state.get("edge_nav") not in NAV:
     st.session_state.edge_nav = "Today"
-# Streamlit's native sidebar toggle is the actual top-left hamburger control.
-# The sidebar starts collapsed and its radio navigation works on touch and desktop.
-with st.sidebar:
-    st.markdown("## 🏀 NBA EDGE AI")
-    st.caption("NAVIGATION")
-    selected_page = st.radio("APPLICATION SECTIONS", NAV,
-        index=NAV.index(st.session_state.edge_nav), key="edge_sidebar_nav", label_visibility="collapsed")
-    if selected_page != st.session_state.edge_nav:
-        st.session_state.edge_nav = selected_page
-        st.rerun()
-    st.divider()
-    st.caption("NBA EDGE · DATA WORKSPACE")
 page = st.session_state.edge_nav
+with st.popover(f"☰  {page}"):
+    for name in NAV:
+        if st.button(name, key=f"menu_{name}", width="stretch"):
+            st.session_state.edge_nav = name
+            st.rerun()
 today = datetime.now(CT).date()
 
 if page == "Slip checker":
     st.markdown(edge_ui.CSS, unsafe_allow_html=True)
     slip.render(today)
-elif page in ("Settings", "Results"):
+elif page == "Settings":
     edge_ui.render([], today, page)
 else:
     day = st.date_input("GAME DATE", value=today, key="edge_selected_date")

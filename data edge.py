@@ -1,0 +1,327 @@
+"""Schedule and odds: The Odds API. Rosters and player game logs: ESPN."""
+from __future__ import annotations
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+import requests
+import streamlit as st
+
+ODDS_API_BASE = "https://api.the-odds-api.com/v4"
+ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
+ESPN_WEB = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba"
+CT = ZoneInfo("America/Chicago")
+
+# Internal team IDs used throughout the app (a static table, no network).
+TEAM_DIRECTORY = [
+    (1610612737,"Atlanta Hawks","ATL"),(1610612738,"Boston Celtics","BOS"),
+    (1610612751,"Brooklyn Nets","BKN"),(1610612766,"Charlotte Hornets","CHA"),
+    (1610612741,"Chicago Bulls","CHI"),(1610612739,"Cleveland Cavaliers","CLE"),
+    (1610612742,"Dallas Mavericks","DAL"),(1610612743,"Denver Nuggets","DEN"),
+    (1610612765,"Detroit Pistons","DET"),(1610612744,"Golden State Warriors","GSW"),
+    (1610612745,"Houston Rockets","HOU"),(1610612754,"Indiana Pacers","IND"),
+    (1610612746,"LA Clippers","LAC"),(1610612747,"Los Angeles Lakers","LAL"),
+    (1610612763,"Memphis Grizzlies","MEM"),(1610612748,"Miami Heat","MIA"),
+    (1610612749,"Milwaukee Bucks","MIL"),(1610612750,"Minnesota Timberwolves","MIN"),
+    (1610612740,"New Orleans Pelicans","NOP"),(1610612752,"New York Knicks","NYK"),
+    (1610612760,"Oklahoma City Thunder","OKC"),(1610612753,"Orlando Magic","ORL"),
+    (1610612755,"Philadelphia 76ers","PHI"),(1610612756,"Phoenix Suns","PHX"),
+    (1610612757,"Portland Trail Blazers","POR"),(1610612758,"Sacramento Kings","SAC"),
+    (1610612759,"San Antonio Spurs","SAS"),(1610612761,"Toronto Raptors","TOR"),
+    (1610612762,"Utah Jazz","UTA"),(1610612764,"Washington Wizards","WAS"),
+]
+TEAM_BY_ID = {x[0]: {"id":x[0],"full_name":x[1],"abbreviation":x[2]} for x in TEAM_DIRECTORY}
+TEAM_BY_NAME = {x[1]: x[0] for x in TEAM_DIRECTORY}
+
+class ProviderError(RuntimeError):
+    def __init__(self, category: str, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.category, self.status_code = category, status_code
+
+
+PROVIDER_DIAGNOSTICS: dict[str, dict] = {}
+
+def _diagnostic(provider, ok, status=None, message="", cached=False):
+    PROVIDER_DIAGNOSTICS[provider] = {"provider": provider, "ok": bool(ok), "status_code": status,
+        "message": str(message)[:240], "updated": datetime.now().astimezone().isoformat(timespec="seconds"), "cached": bool(cached)}
+
+def provider_diagnostics():
+    return {k: dict(v) for k, v in PROVIDER_DIAGNOSTICS.items()}
+
+
+ALIASES = {"los angeles clippers": "LA Clippers"}
+NAMES = {name.lower(): name for _, name, _ in TEAM_DIRECTORY}
+ABBR = {name: abbr for _, name, abbr in TEAM_DIRECTORY}
+ID_BY_ABBR = {abbr: tid for tid, _, abbr in TEAM_DIRECTORY}
+ESPN_ABBR = {"GSW": "GS", "NYK": "NY", "NOP": "NO", "SAS": "SA", "UTA": "UTAH", "WAS": "WSH"}
+FROM_ESPN = {v: k for k, v in ESPN_ABBR.items()}
+
+
+def _team_name(value):
+    key = " ".join(str(value or "").lower().split())
+    return ALIASES.get(key) or NAMES.get(key) or str(value or "").strip()
+
+
+def _fetch(provider, url, params=None):
+    """GET JSON. Errors never include the URL or parameters, which may hold a key."""
+    def fail(category, text, status=None):
+        _diagnostic(provider, False, status, text)
+        return ProviderError(category, f"{provider}: {text}", status)
+    try:
+        response = requests.get(url, params=params, timeout=(4, 10),
+                                headers={"User-Agent": "NBAEdge/1.0", "Accept": "application/json"})
+    except requests.Timeout:
+        raise fail("timeout", "request timed out.") from None
+    except requests.RequestException:
+        raise fail("network", "could not be reached.") from None
+    status = response.status_code
+    if status in (401, 403):
+        raise fail("unauthorized", f"request was rejected (HTTP {status}). "
+                   + ("Check ODDS_API_KEY and your usage." if provider == "The Odds API" else ""), status)
+    if status == 429:
+        raise fail("rate_limited", "rate limit or request allowance reached (HTTP 429).", status)
+    if not response.ok:
+        raise fail("request_error", f"returned HTTP {status}.", status)
+    try:
+        payload = response.json()
+    except ValueError:
+        raise fail("invalid_json", "returned invalid JSON.", status) from None
+    _diagnostic(provider, True, status, "OK")
+    return payload
+
+
+def get_odds_key():
+    """Streamlit Secrets first, then the environment."""
+    try:
+        key = str(st.secrets.get("ODDS_API_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    return key or os.getenv("ODDS_API_KEY", "").strip()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _odds_board(api_key: str) -> list:
+    payload = _fetch("The Odds API", f"{ODDS_API_BASE}/sports/basketball_nba/odds",
+                     {"apiKey": api_key, "regions": "us", "markets": "spreads,totals",
+                      "oddsFormat": "american", "dateFormat": "iso"})
+    if not isinstance(payload, list):
+        raise ProviderError("invalid_schema", "The Odds API: unexpected response structure.")
+    return payload
+
+
+def _books(raw):
+    """Keep well-formed markets and use the same team names as the schedule."""
+    books = []
+    for book in raw if isinstance(raw, list) else []:
+        markets = []
+        for market in (book.get("markets") or []) if isinstance(book, dict) else []:
+            if not isinstance(market, dict) or not market.get("key"):
+                continue
+            outcomes = [{**o, "name": _team_name(o["name"])} for o in market.get("outcomes") or []
+                        if isinstance(o, dict) and o.get("name") and o.get("point") is not None]
+            markets.append({**market, "outcomes": outcomes})
+        if markets:
+            books.append({**book, "markets": markets})
+    return books
+
+
+def games_for_date(game_date: str, odds_api_key: str = "") -> list:
+    """Games on a Central Time date. Raises ProviderError on failure; [] means none listed."""
+    key = odds_api_key or get_odds_key()
+    if not key:
+        raise ProviderError("missing_key", "The Odds API: ODDS_API_KEY is not configured.")
+    events = _odds_board(key)
+    games, seen, bad = [], set(), 0
+    for event in events:
+        try:
+            start = datetime.fromisoformat(str(event["commence_time"]).replace("Z", "+00:00"))
+            local = start.astimezone(CT).date().isoformat()
+            event_id = str(event["id"])
+            home, away = _team_name(event["home_team"]), _team_name(event["away_team"])
+            if not (event_id and home and away and start.tzinfo):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            bad += 1
+            continue
+        if local != game_date or event_id in seen or (home, away) in seen:
+            continue
+        seen.update({event_id, (home, away)})
+        games.append({"id": event_id, "gameId": event_id, "odds_api_event_id": event_id,
+                      "gameTimeUTC": start.isoformat(), "gameStatusText": "Listed",
+                      "homeTeam": {"teamName": home, "teamTricode": ABBR.get(home)},
+                      "awayTeam": {"teamName": away, "teamTricode": ABBR.get(away)},
+                      "bookmakers": _books(event.get("bookmakers")),
+                      "schedule_source": "The Odds API"})
+    if events and bad == len(events):
+        raise ProviderError("invalid_schema", "The Odds API: no usable events in the response.")
+    return sorted(games, key=lambda g: g["gameTimeUTC"])
+
+
+def _season_label(season):
+    if isinstance(season, str) and "-" in season:
+        return season
+    return f"{int(season)}-{(int(season) + 1) % 100:02d}"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def teams() -> list:
+    return [dict(x) for x in TEAM_BY_ID.values()]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def roster(team_ids: tuple, season=None) -> list:
+    out = []
+    for team_id in team_ids:
+        team = TEAM_BY_ID.get(int(team_id))
+        if not team:
+            continue
+        code = ESPN_ABBR.get(team["abbreviation"], team["abbreviation"]).lower()
+        payload = _fetch("ESPN", f"{ESPN_SITE}/teams/{code}/roster")
+        athletes = payload.get("athletes") if isinstance(payload, dict) else None
+        if not isinstance(athletes, list):
+            raise ProviderError("invalid_schema", "ESPN: roster response had no athletes list.")
+        for a in athletes:
+            if not isinstance(a, dict) or not str(a.get("id", "")).isdigit():
+                continue
+            out.append({"id": int(a["id"]), "first_name": a.get("firstName", ""),
+                        "last_name": a.get("lastName", ""), "team": dict(team),
+                        "position": (a.get("position") or {}).get("abbreviation", ""),
+                        "jersey_number": a.get("jersey"), "source": "ESPN"})
+    return out
+
+
+def _number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_gamelog(payload) -> list:
+    """ESPN athlete gamelog to the app's log rows, newest first, regular season only."""
+    if not isinstance(payload, dict):
+        raise ProviderError("invalid_schema", "ESPN: unexpected game log response.")
+    if not payload.get("seasonTypes"):
+        return []
+    labels, events = payload.get("labels"), payload.get("events")
+    if not isinstance(labels, list) or not isinstance(events, dict) or not {"MIN", "PTS", "REB", "AST"} <= set(labels):
+        raise ProviderError("invalid_schema", "ESPN: game log format was not recognised.")
+    rows, seen = [], set()
+    for season_type in payload["seasonTypes"]:
+        if "regular" not in str(season_type.get("displayName", "")).lower():
+            continue
+        for category in season_type.get("categories") or []:
+            for item in category.get("events") or []:
+                event_id = str(item.get("eventId"))
+                game, values = events.get(event_id), item.get("stats") or []
+                if event_id in seen or not game or len(values) != len(labels):
+                    continue
+                seen.add(event_id)
+                stat = dict(zip(labels, values))
+                def split(label):
+                    made, _, tried = str(stat.get(label, "")).partition("-")
+                    return _number(made), _number(tried)
+                def team_of(node):
+                    code = str((node or {}).get("abbreviation", ""))
+                    return ID_BY_ABBR.get(FROM_ESPN.get(code, code))
+                mine, other = team_of(game.get("team")), team_of(game.get("opponent"))
+                away = game.get("atVs") == "@"
+                (fgm, fga), (fg3m, fg3a), (ftm, fta) = split("FG"), split("3PT"), split("FT")
+                rows.append({"pts": _number(stat["PTS"]), "reb": _number(stat["REB"]),
+                             "ast": _number(stat["AST"]), "min": str(stat["MIN"]),
+                             "fgm": fgm, "fga": fga, "fg3m": fg3m, "fg3a": fg3a, "ftm": ftm, "fta": fta,
+                             "stl": _number(stat.get("STL")), "blk": _number(stat.get("BLK")),
+                             "tov": _number(stat.get("TO")),
+                             "team": dict(TEAM_BY_ID.get(mine, {"id": mine})),
+                             "game": {"id": event_id, "date": str(game.get("gameDate", ""))[:10],
+                                      "home_team_id": other if away else mine,
+                                      "visitor_team_id": mine if away else other},
+                             "source": "ESPN"})
+    return sorted(rows, key=lambda r: r["game"]["date"], reverse=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _player_log(player_id: int, season: int) -> list:
+    start = int(_season_label(season).split("-")[0])  # ESPN names a season by its end year
+    return parse_gamelog(_fetch("ESPN", f"{ESPN_WEB}/athletes/{player_id}/gamelog", {"season": start + 1}))
+
+
+def logs(ids: tuple, season) -> dict:
+    """Per-player logs. One failed player is left empty; if all fail, raise."""
+    def one(player_id):
+        try:
+            return player_id, _player_log(int(player_id), season), None
+        except ProviderError as error:
+            return player_id, [], error
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(one, ids))
+    if results and all(error for _, _, error in results):
+        raise results[0][2]
+    return {player_id: rows for player_id, rows, _ in results}
+
+
+def _current_season_start():
+    d = date.today()
+    return d.year if d.month >= 10 else d.year - 1
+
+
+def _date_sort_key(raw):
+    text = str(raw or "")
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%m/%d/%Y", "%Y-%m-%dT%H:%M:%S"):
+        try: return datetime.strptime(text[:len(datetime.now().strftime(fmt))], fmt).timestamp()
+        except ValueError: pass
+    try: return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError: return 0.0
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def defensive_logs(team_ids: tuple, season: int, limit: int = 15):
+    # No league-wide defence-versus-position sample is available, so none is invented.
+    return {int(t): {} for t in team_ids}, {}
+
+
+def clear_provider_cache():
+    for fn in (_odds_board, teams, roster, _player_log, defensive_logs):
+        fn.clear()
+
+
+def rank_defense(entries) -> dict:
+    """entries: (position, log row). Returns {position: {team_id: {stat: (allowed per game, rank)}}}.
+    Rank 1 allows the least (toughest), 30 the most."""
+    totals, games = {}, {}
+    for group, row in entries:
+        game, mine = row["game"], row["team"].get("id")
+        opponent = game["visitor_team_id"] if game["home_team_id"] == mine else game["home_team_id"]
+        if not opponent or _number(row["min"]) <= 0:
+            continue
+        games.setdefault(opponent, set()).add(game["id"])
+        bucket = totals.setdefault(group, {}).setdefault(opponent, {"PTS": 0, "REB": 0, "AST": 0})
+        for stat in bucket:
+            bucket[stat] += row[stat.lower()]
+    result = {}
+    for group, by_team in totals.items():
+        for stat in ("PTS", "REB", "AST"):
+            ordered = sorted(by_team, key=lambda t: by_team[t][stat] / len(games[t]))
+            for rank, team in enumerate(ordered, 1):
+                result.setdefault(group, {}).setdefault(team, {})[stat] = (by_team[team][stat] / len(games[team]), rank)
+    return result
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def league_defense(season: int) -> dict:
+    players = roster(tuple(TEAM_BY_ID), season)
+
+    def one(player):
+        letters = str(player["position"]).upper()
+        group = "C" if letters == "C" else "G" if "G" in letters else "F" if "F" in letters else None
+        try:
+            return group, _player_log(player["id"], season), False
+        except ProviderError:
+            return group, [], True
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(one, players))
+    failed = sum(bad for _, _, bad in results)
+    if failed > len(players) * 0.05:  # partial data would give wrong ranks
+        raise ProviderError("incomplete", f"ESPN: {failed} of {len(players)} player logs failed. Try again shortly.")
+    return rank_defense((group, row) for group, rows, _ in results if group for row in rows)
