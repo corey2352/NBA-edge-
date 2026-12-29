@@ -1,0 +1,38 @@
+from datetime import date
+
+from core import check_leg, implied_totals, parse_games, parse_props
+
+
+def test_home_favorite():
+    assert implied_totals(220, -6) == (113, 107)
+
+
+def test_home_underdog():
+    assert implied_totals(220, 6) == (107, 113)
+
+
+def test_parse_uses_central_date_and_home_spread():
+    event = {
+        "commence_time": "2026-12-30T01:00:00Z", "home_team": "H", "away_team": "A",
+        "bookmakers": [{"markets": [
+            {"key": "spreads", "outcomes": [{"name": "A", "point": 4}, {"name": "H", "point": -4}]},
+            {"key": "totals", "outcomes": [{"name": "Over", "point": 230}]},
+        ]}],
+    }
+    game = parse_games([event], date(2026, 12, 29))[0]
+    assert (game["home_implied"], game["away_implied"]) == (117, 113)
+    assert parse_games([event], date(2026, 12, 30)) == []
+
+
+def test_check_leg_sides_and_small_sample():
+    logs = [{"pts": 30, "reb": 5, "ast": 5, "min": "34"}] * 12
+    assert check_leg(logs, "PTS", 20.5, "over")[2] == "green"
+    assert check_leg(logs, "PTS", 20.5, "under")[2] == "red"
+    assert check_leg(logs[:9], "PTS", 20.5, "over")[1] is None
+    assert check_leg(logs + [{"pts": 0, "reb": 0, "ast": 0, "min": "00"}], "PRA", 30.5, "over")[3] == 12
+
+
+def test_parse_props_takes_median_over_line():
+    books = [{"markets": [{"key": "player_points", "outcomes": [
+        {"name": "Over", "description": "P", "point": x}]}]} for x in (20.5, 22.5)]
+    assert parse_props({"bookmakers": books}, "player_points") == {"P": 21.5}

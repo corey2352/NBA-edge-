@@ -58,3 +58,15 @@ def check_leg(logs, stat, line, side):
     chance = round(100 * (wins + 1) / (over + under + 2))  # recent games count twice
     color = "green" if chance >= 57 else "red" if chance <= 43 else "orange"
     return round(projection, 1), chance, color, len(values)
+
+
+def parse_props(event, market):
+    """Median line per player for one prop market, across books."""
+    lines = {}
+    for book in event.get("bookmakers", []):
+        for m in book.get("markets", []):
+            if m["key"] == market:
+                for o in m["outcomes"]:
+                    if o["name"] == "Over":
+                        lines.setdefault(o["description"], []).append(o["point"])
+    return {player: median(points) for player, points in lines.items()}

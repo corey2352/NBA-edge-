@@ -4,6 +4,7 @@ from datetime import datetime
 import requests
 import streamlit as st
 
+import props
 import slip
 from core import CT, parse_games
 
@@ -23,11 +24,6 @@ if not st.session_state.get("ok"):
     st.stop()
 
 
-if st.radio("Page", ["Today", "Slip checker"], horizontal=True) == "Slip checker":
-    slip.render(datetime.now(CT).date())
-    st.stop()
-
-
 @st.cache_data(ttl=900, show_spinner="Loading lines")
 def fetch(key):
     r = requests.get(
@@ -39,6 +35,18 @@ def fetch(key):
         raise RuntimeError(f"Odds provider returned {r.status_code}")
     return r.json(), datetime.now(CT)
 
+
+page = st.radio("Page", ["Today", "Players", "Slip checker"], horizontal=True)
+today = datetime.now(CT).date()
+if page == "Slip checker":
+    slip.render(today)
+    st.stop()
+if page == "Players":
+    try:
+        props.render(fetch(st.secrets["ODDS_API_KEY"])[0], today)
+    except (KeyError, requests.RequestException, RuntimeError):
+        st.error("Couldn't load games. Check your odds key.")
+    st.stop()
 
 st.title("Today’s slate")
 day = st.date_input("Date", datetime.now(CT).date())
@@ -64,10 +72,7 @@ def show(value, fmt=".1f"):
 
 for g in games:
     with st.container(border=True):
-        st.subheader(f"{g['away']} at {g['home']}")
-        st.write(f"{g['start']:%I:%M %p} CT")
-        a, b = st.columns(2)
-        a.metric("Home spread", show(g["spread"], "+.1f"))
-        b.metric("Total", show(g["total"]))
-        a.metric("Away implied", show(g["away_implied"]))
-        b.metric("Home implied", show(g["home_implied"]))
+        st.markdown(f"**{g['away']} at {g['home']}**")
+        st.caption(f"{g['start']:%I:%M %p} CT")
+        st.markdown(f"Home spread **{show(g['spread'], '+.1f')}**, total **{show(g['total'])}**")
+        st.markdown(f"Implied: away **{show(g['away_implied'])}**, home **{show(g['home_implied'])}**")
