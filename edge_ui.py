@@ -11,7 +11,7 @@ CSS = r"""
 <style>
 :root{--bg:#070d1a;--panel:#101b30;--panel2:#142440;--line:#263957;--blue:#2388ff;--green:#20c997;--red:#ff5c70;--yellow:#f4bd4f;--muted:#9aabc4}
 .stApp{background:radial-gradient(ellipse at 50% -20%,#172b4d 0%,#080f1d 48%,#060b15 100%);color:#edf4ff}
-.block-container{max-width:900px;padding:1rem .75rem 6.8rem!important}
+.block-container{max-width:900px;padding:1rem .75rem 2rem!important}
 [data-testid="stHeader"]{background:transparent}
 [data-testid="stToolbar"]{right:.5rem}
 h1,h2,h3{letter-spacing:-.025em;color:#f3f7ff!important}
@@ -37,8 +37,7 @@ small,.muted{color:var(--muted)}
 .edge-stat{background:#0a1629;border:1px solid #263957;border-radius:10px;padding:8px 6px;text-align:center}
 .edge-stat b{display:block;font-size:1.03rem;color:#f2f7ff}.edge-stat small{font-size:.64rem;color:#a6b7cf}
 .edge-rule{height:1px;background:#2b3e5d;margin:10px 0}
-[data-testid="stBottomBlockContainer"]{background:rgba(6,12,23,.96);border-top:1px solid #243653}
-@media(max-width:430px){.block-container{padding-left:.62rem!important;padding-right:.62rem!important}.edge-card{padding:10px}.edge-stat{padding:7px 3px}[data-testid="stMetricValue"]{font-size:1rem!important}.stButton>button{font-size:.76rem;padding-left:.25rem;padding-right:.25rem}}
+@media(max-width:430px){.block-container{padding-left:.62rem!important;padding-right:.62rem!important;padding-bottom:2rem!important}.edge-card{padding:10px}.edge-stat{padding:7px 3px}[data-testid="stMetricValue"]{font-size:1rem!important}.stButton>button{font-size:.76rem;padding-left:.25rem;padding-right:.25rem}}
 </style>
 """
 
@@ -69,7 +68,7 @@ def render(events, today, page):
         return
     if not events:
         st.warning('No NBA schedule records were returned for this date. This is a data-source result, not an empty projection board.')
-        st.caption('Check the selected date and NBA.com data connection in Settings. The schedule is independent of sportsbook odds.')
+        st.caption('Check the selected date and provider diagnostics in Settings. The schedule is independent of sportsbook odds.')
         return
     labels = {f"{e['away_team']} at {e['home_team']}": e for e in events}
     label_list = list(labels)
@@ -171,6 +170,7 @@ def render(events, today, page):
 def _game_header(event, game):
     _card(f'''<div class="edge-kicker">GAME CENTER · {game.get('start').strftime('%a, %b %d · %I:%M %p CT') if game.get('start') else 'SCHEDULED'}</div>
     <div style="display:flex;justify-content:space-between;gap:8px;margin:7px 0"><span class="edge-team">{_safe(event['away_team'])}</span><span class="edge-kicker">AT</span><span class="edge-team">{_safe(event['home_team'])}</span></div>
+    <div class="edge-kicker" style="margin:5px 0">{_safe(str(event.get('schedule_status') or 'STATUS UNAVAILABLE'))} · SCORE {event.get('away_score') if event.get('away_score') is not None else '—'} – {event.get('home_score') if event.get('home_score') is not None else '—'}{(' · '+_safe(str(event.get('venue'))) ) if event.get('venue') else ''}</div>
     <div class="edge-rule"></div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">
     <div class="edge-stat"><small>HOME SPREAD</small><b>{_fmt(game.get('spread'))}</b></div><div class="edge-stat"><small>GAME TOTAL</small><b>{_fmt(game.get('total'))}</b></div><div class="edge-stat"><small>AWAY / HOME</small><b>{_fmt(game.get('away_implied'))} / {_fmt(game.get('home_implied'))}</b></div></div>
     <div class="edge-kicker" style="margin-top:8px">{_safe(event.get('schedule_source','Schedule source unavailable'))} · SPORTSBOOK LINES {'AVAILABLE' if game.get('total') is not None or game.get('spread') is not None else 'NOT AVAILABLE'}</div>''')
@@ -331,24 +331,31 @@ def _settings():
         except Exception:
             configured = False
         st.write(f"**{label}:** {'Configured' if configured else 'Not configured'}")
-    st.markdown("#### NBA.com data connection")
-    st.caption("NBA Edge now uses NBA.com stats endpoints for schedules, rosters and player game logs. No Ball Don't Lie credential is required. NBA.com stats endpoints are public but not a guaranteed public API; Streamlit Cloud may receive rate limits or access blocks.")
-    if st.button('TEST NBA.COM DATA ACCESS', key='edge_test_nba_access', use_container_width=True):
+    st.markdown("#### Provider status & diagnostics")
+    st.caption("Schedule uses ESPN first and NBA.com ScoreboardV3 as fallback. Roster and historical player logs are independent NBA.com requests; failures do not block the schedule interface.")
+    if st.button('TEST SCHEDULE PROVIDERS', key='edge_test_nba_access', use_container_width=True):
         try:
             from datetime import date
             rows = __import__('data_edge').games_for_date(date.today().isoformat())
-            st.success(f'NBA.com ScoreboardV3 responded. Games returned: {len(rows)}.')
+            st.success(f'Schedule provider returned {len(rows)} game(s).')
         except ProviderError as exc:
-            st.error(f'NBA.com connection failed ({exc.category}): {exc}')
+            st.error(f'Schedule unavailable ({exc.category}): {exc}')
         try:
             directory = teams()
-            st.success(f'NBA team directory ready: {len(directory)} teams.')
+            st.success(f'Static NBA team directory ready: {len(directory)} teams.')
         except Exception as exc:
             st.warning(f'Team directory unavailable: {type(exc).__name__}.')
+    diagnostics = __import__('data_edge').provider_diagnostics()
+    if diagnostics:
+        st.dataframe([{"PROVIDER":v.get("provider"),"OK":v.get("ok"),"HTTP":v.get("status_code") or "—",
+                       "LAST UPDATE":v.get("updated"),"DETAIL":v.get("message")} for v in diagnostics.values()],
+                     hide_index=True, use_container_width=True)
+    else:
+        st.info('No provider requests have run in this session yet.')
     st.markdown('[Official NBA injury report](https://www.nba.com/players/injury-report)')
-    st.info('NBA.com injury reports are published as PDFs. Automatic structured injury ingestion is not yet implemented; manual status overrides remain available. No provider key is required for NBA.com data.')
-    st.write('Cache TTLs: NBA schedule 10 min; rosters 1 hour; player game logs 6 hours; team directory 24 hours.')
+    st.info('Automatic structured injury/news ingestion is not implemented. Manual availability overrides remain available. Usage rate and opportunity fields such as rebound chances, potential assists, touches and drives are not supplied by the current historical-log adapter and are shown as unavailable rather than inferred.')
+    st.write('Cache TTLs: ESPN/NBA schedule 5 min; rosters 1 hour; player game logs 6 hours; team directory 24 hours.')
     if st.button('CLEAR CACHED DATA', key='edge_clear_cache'):
         clear_provider_cache()
         st.cache_data.clear()
-        st.success('NBA.com and application caches cleared.')
+        st.success('Provider and application caches cleared.')

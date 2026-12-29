@@ -1,85 +1,72 @@
 # NBA Edge — Streamlit application
 
-NBA Edge is a mobile-first Streamlit NBA analytics application. The project now uses NBA.com stats endpoints for its basketball schedule, team rosters and player game logs. Ball Don't Lie has been removed from the live application data path.
+NBA Edge is the existing mobile-first Streamlit NBA analytics application. This repair keeps the existing projection engine, player/game pages, manual availability controls, scenarios, results/settings views and slip checker. It does not replace the project with a new app.
 
 ## Deployment
 
 - Streamlit Cloud main file: `app.py`
 - Python dependencies: `requirements.txt`
-- Required secret only when the password gate is enabled: `APP_PASSWORD`
-- Optional `ODDS_API_KEY`: sportsbook spreads, totals and prop markets. The game schedule still loads without it.
-- Optional `ANTHROPIC_API_KEY`: screenshot-based slip OCR.
-- `BDL_API_KEY` is no longer read or required. You can remove it from Streamlit Cloud Secrets.
+- Required secret when the password gate is enabled: `APP_PASSWORD`
+- Optional `ODDS_API_KEY`: sportsbook spreads/totals/props; not required for schedules
+- Optional `ANTHROPIC_API_KEY`: slip screenshot OCR
+- `BDL_API_KEY` is not read or required
 
-## NBA.com data integration
+## Schedule and scoreboard providers
 
-`data_edge.py` is the centralized NBA.com adapter. It uses:
+`data_edge.py` now uses the following bounded, cached provider order for a selected date:
 
-- `https://stats.nba.com/stats/scoreboardv3` — schedule for a requested date.
-- `https://stats.nba.com/stats/commonteamroster` — current-season team roster.
-- `https://stats.nba.com/stats/playergamelogs` — league player game-log dataset, filtered locally to the selected roster players.
-- A static directory of NBA team IDs/names, avoiding an unnecessary provider request for team identity.
+1. ESPN public scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=YYYYMMDD`
+2. NBA.com ScoreboardV3 fallback: `https://stats.nba.com/stats/scoreboardv3?GameDate=YYYY-MM-DD&LeagueID=00`
 
-The adapter sends browser-style NBA stats headers, applies bounded retries and timeouts, validates the `resultSets` schema, caches results, and returns safe diagnostic categories. It never sends an API key or Authorization header to NBA.com.
+ESPN game records are normalized to the existing event format with ESPN game ID, home/away full names and abbreviations, UTC tipoff, status, scores and venue when present. A legitimate empty ESPN `events` list is treated as an empty slate, not as provider failure. NBA.com is not called after a valid ESPN response. If both providers fail, the user sees a provider error and can manually retry.
 
-**Important limitation:** NBA stats endpoints are public-facing NBA.com endpoints but are not a guaranteed, supported third-party public API contract. NBA.com can change schemas, throttle requests, or block cloud-host IP ranges. This environment could not make outbound requests to `stats.nba.com` (DNS/network unavailable), so live access from your Streamlit Cloud deployment has not been verified. Use Settings → TEST NBA.COM DATA ACCESS after deployment. If Streamlit Cloud receives HTTP 403/429 or a block page, the next step is a documented alternative source or a permitted NBA data feed—not another Ball Don't Lie key.
+Schedule results are cached for five minutes. Network calls have finite connect/read timeouts and no retry loop. The authenticated app shell does not call a schedule, roster, stats or odds provider automatically. The user explicitly loads the selected date.
 
-## Injury data
+## Player / roster data coverage
 
-NBA publishes its official injury report at [NBA.com Injury Report](https://www.nba.com/players/injury-report). Reports are published as PDFs and updated during the day. This project currently links to the official report and retains manual availability overrides, but it does **not** yet parse the PDF into structured automatic player injury records. Do not treat manual overrides as official live injury data.
+- Team directory: static NBA team IDs, full names and abbreviations (30 teams).
+- Roster: NBA.com `CommonTeamRoster`, cached one hour.
+- Historical player game logs: NBA.com `PlayerGameLogs`, cached six hours; filtered locally to the selected roster.
+- Box-score fields parsed: minutes, points, rebounds, assists, steals, blocks, turnovers, FGM/FGA, 3PM/3PA, FTM/FTA and shooting percentages when present.
+- Advanced opportunity fields (usage rate, rebound chances, potential assists, touches, drives and assist opportunities), automated injury/news ingestion and confirmed starting status are not currently provided. They are not substituted with averages or fabricated zeros; the UI notes these limitations.
+- NBA.com roster and historical-stat requests remain independent from schedule loading. Their failures are caught in the player view and do not block the app shell or schedule.
+- NBA-wide defense-versus-position remains unavailable rather than being estimated from an incomplete selected-team sample.
 
-## Current implemented behavior
+## Navigation and startup
 
-- Schedule retrieval is separate from odds retrieval. Scheduled games can be shown even if no sportsbook markets are returned.
-- The Odds API remains optional and supplies spreads/totals/props only where available.
-- Both selected teams' NBA.com rosters are loaded from `CommonTeamRoster`.
-- Player game logs are requested in one cached league-level call and filtered to roster player IDs.
-- Players without logs remain visible but receive no fabricated projection.
-- Existing projection engine, seven derived markets, manual injury controls, slip checker, and bottom navigation are retained.
-- NBA-wide defense-versus-position averages are intentionally withheld. The prior selected-team sample was not a genuine league average and must not be represented as one.
+The old fixed bottom navigation has been removed. Streamlit's native top-left sidebar toggle (hamburger) opens the app navigation. The sidebar contains Today, Players, Matchups, Injuries, Scenarios, Results, Settings and Slip checker. It starts collapsed and uses native touch-friendly controls.
 
-## Known limitations / next development tasks
+After a successful password check, the app renders immediately. Schedule retrieval is user-triggered with **Load NBA schedule**; refresh clears cached schedule data and requires a fresh manual load. The existing `APP_PASSWORD` secret and constant-time password comparison are preserved.
 
-1. Verify NBA.com ScoreboardV3, CommonTeamRoster and PlayerGameLogs live from Streamlit Cloud.
-2. Add robust fallbacks for NBA.com cloud-host blocking, while keeping provider labels visible.
-3. Parse the official NBA injury-report PDFs and map player names to NBA IDs; track report timestamp and status source.
-4. Add confirmed starting lineups and distinguish confirmed/projected roles.
-5. Implement full-team minute allocation with position/role constraints and realistic injury/return redistribution.
-6. Implement true league-wide defense-versus-position data and actual league baselines. Current DvP is unavailable, not inferred.
-7. Complete cold/hot shooting, blowout, overtime and combined scenario models with independently explainable assumptions.
-8. Add distribution calibration, probability validation and custom-line workflows. Current probability estimates are not calibrated.
-9. Add persistent pregame snapshots and chronological backtesting. No accuracy or profitability claim is supported yet.
-10. Run actual Streamlit browser and iPhone viewport checks at 375, 390 and 430 CSS pixels. These were not possible in this environment.
-11. Audit the mobile bottom navigation in deployed Safari; Streamlit's own toolbar/browser UI can differ by app version and device.
+## Diagnostics
 
-## Tests
+Settings includes provider status diagnostics with provider name, success/failure, HTTP status when available, last update time and a short safe error description. Secrets and authorization headers are not shown. Schedule, roster, player logs and optional odds failures are not treated as the same provider failure.
+
+## Tests and verification
 
 Run:
 
 ```bash
-pytest -q
 python -m py_compile app.py core.py data_edge.py edge_ui.py engine.py props.py slip.py
+pytest -q
 ```
 
-The automated tests use mocked NBA.com responses. Passing tests prove parsing and internal behavior only; they do not prove NBA.com will allow requests from your deployed host.
+The test suite includes mocked ESPN event normalization, date parameter construction, ESPN timeout handling, ESPN-first behavior, NBA.com fallback and total-provider failure. Passing mocked tests verifies local parsing and fallback logic only.
 
+Live endpoint checks and Streamlit Cloud/browser/mobile tests were not possible in the repair environment: outbound DNS resolution failed for ESPN and the `streamlit` executable was not installed in the runtime. The actual ESPN/NBA.com response from the deployed Cloud host therefore remains unverified. The hamburger interaction is Streamlit's native sidebar, but iPhone Safari viewport testing remains outstanding.
 
-## Password/login troubleshooting
+## Existing feature limitations retained
 
-The login now uses an explicit **Unlock NBA Edge** submit button and trims accidental
-leading/trailing whitespace from the password and configured secret. If login still
-does not unlock:
+Automatic injury PDF parsing, confirmed lineup ingestion, complete role-constrained minute redistribution, robust league-wide DvP, fully validated probability calibration, persistent snapshots and chronological backtesting are not implemented by this repair. Existing projection/scenario calculations have been retained rather than replaced with placeholder models. No profitability or prediction-accuracy claim is made.
 
-1. Open Streamlit Cloud → your app → **Manage app** → **Settings** → **Secrets**.
-2. Confirm the secret name is exactly `APP_PASSWORD` (case-sensitive).
-3. Set it as a quoted TOML string, for example `APP_PASSWORD = "your chosen password"`.
-4. Save and reboot the app. Enter the same password and tap **Unlock NBA Edge**.
-5. If the password is accepted but the page takes too long, check **Manage app → Logs**.
-   NBA.com and optional odds requests now have shorter timeouts; a provider failure should
-   show an error instead of waiting through multiple long retries.
+## Streamlit Cloud deployment
 
-Do not paste your real password into chat, GitHub, screenshots, or source files.
+1. Download/unzip the project and upload the contents of `nba_edge_manual_schedule` to the existing GitHub repository, preserving its current project files and history.
+2. In Streamlit Cloud, open the existing app and confirm **Main file path** is `app.py`.
+3. In **Manage app → Settings → Secrets**, preserve `APP_PASSWORD` and any existing optional keys. Do not paste secrets into GitHub or the ZIP.
+4. Commit/push the updated project and reboot the existing Streamlit Cloud app.
+5. Enter the existing password. The main app should render without waiting for data providers.
+6. Open the sidebar hamburger at the top-left, choose Today, select a date and tap **Load NBA schedule**. Use Refresh to request fresh schedule data.
+7. Open Settings → Provider status & diagnostics to inspect the schedule provider result.
 
-## Startup responsiveness hotfix (2026-12-29)
-
-The post-login startup path now requests the NBA.com schedule before optional odds data. NBA.com and Odds API requests use short connect/read timeouts and do not perform automatic retries during initial page rendering. This prevents an unavailable optional odds provider or slow NBA.com response from holding the whole app in a long retry cycle after the password is accepted. Provider failures remain visible as diagnostics; this does not bypass authentication or fabricate games. The deployed Streamlit Cloud app still needs a live verification because this environment cannot run Streamlit or reach NBA.com.
+No new paid API subscription or required secret was added.

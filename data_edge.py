@@ -9,12 +9,15 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Any
+from datetime import timezone
 import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 BASE = "https://stats.nba.com/stats/"
+ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; NBAEdge/1.0)", "Accept": "application/json"}
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
@@ -63,6 +66,14 @@ def _session():
     return s
 
 _SESSION = _session()
+PROVIDER_DIAGNOSTICS: dict[str, dict] = {}
+
+def _diagnostic(provider, ok, status=None, message="", cached=False):
+    PROVIDER_DIAGNOSTICS[provider] = {"provider": provider, "ok": bool(ok), "status_code": status,
+        "message": str(message)[:240], "updated": datetime.now().astimezone().isoformat(timespec="seconds"), "cached": bool(cached)}
+
+def provider_diagnostics():
+    return {k: dict(v) for k, v in PROVIDER_DIAGNOSTICS.items()}
 
 
 def _result_rows(payload: dict, preferred: str | None = None) -> list[dict]:
@@ -89,7 +100,7 @@ def get(endpoint: str, **params: Any) -> dict:
     """Call a public NBA.com stats endpoint; never requires an API key."""
     endpoint = endpoint.strip("/")
     try:
-        response = _SESSION.get(BASE + endpoint, params=params, headers=HEADERS, timeout=(1, 2))
+        response = _SESSION.get(BASE + endpoint, params=params, headers=HEADERS, timeout=(2, 4))
     except requests.Timeout as exc:
         raise ProviderError("timeout", f"NBA.com timed out while requesting {endpoint}.") from exc
     except requests.RequestException as exc:
@@ -111,6 +122,72 @@ def get(endpoint: str, **params: Any) -> dict:
     if not isinstance(payload, dict):
         raise ProviderError("invalid_schema", f"NBA.com returned an unexpected payload for {endpoint}.")
     return payload
+
+
+def _espn_request(game_date: str) -> dict:
+    """Fetch ESPN's public scoreboard with a bounded request and strict JSON validation."""
+    try:
+        response = requests.get(ESPN_SCOREBOARD, params={"dates": game_date.replace("-", "")},
+                                headers=ESPN_HEADERS, timeout=(3, 8))
+    except requests.Timeout as exc:
+        _diagnostic("ESPN schedule", False, message="Request timed out")
+        raise ProviderError("timeout", "ESPN schedule request timed out.") from exc
+    except requests.RequestException as exc:
+        _diagnostic("ESPN schedule", False, message=type(exc).__name__)
+        raise ProviderError("network", "ESPN schedule could not be reached.") from exc
+    if not response.ok:
+        _diagnostic("ESPN schedule", False, response.status_code, f"HTTP {response.status_code}")
+        raise ProviderError("request_error", f"ESPN returned HTTP {response.status_code}.", response.status_code)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        _diagnostic("ESPN schedule", False, response.status_code, "Invalid JSON")
+        raise ProviderError("invalid_json", "ESPN returned a non-JSON response.", response.status_code) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("events", []), list):
+        _diagnostic("ESPN schedule", False, response.status_code, "Unexpected response schema")
+        raise ProviderError("invalid_schema", "ESPN scoreboard response had an unexpected structure.", response.status_code)
+    _diagnostic("ESPN schedule", True, response.status_code, f"{len(payload.get('events', []))} event(s)")
+    return payload
+
+
+def _espn_team(team: dict) -> dict:
+    return {"id": team.get("id"), "teamName": team.get("displayName") or team.get("name") or "",
+            "teamCity": team.get("location") or "", "teamTricode": team.get("abbreviation") or "",
+            "score": team.get("score")}
+
+
+def _normalize_espn_event(event: dict) -> dict | None:
+    """Normalize ESPN event/competition/competitor objects to legacy game shape."""
+    competitions = event.get("competitions") or []
+    if not competitions:
+        return None
+    competition = competitions[0]
+    competitors = competition.get("competitors") or []
+    home = next((x for x in competitors if x.get("homeAway") == "home"), None)
+    away = next((x for x in competitors if x.get("homeAway") == "away"), None)
+    if not home or not away:
+        return None
+    ht, at = home.get("team") or {}, away.get("team") or {}
+    if not ht.get("abbreviation") or not at.get("abbreviation"):
+        return None
+    status = (competition.get("status") or {}).get("type") or {}
+    venue = competition.get("venue") or {}
+    return {"id": str(event.get("id") or competition.get("id") or ""),
+        "gameId": str(event.get("id") or competition.get("id") or ""),
+        "gameTimeUTC": event.get("date"), "gameStatusText": status.get("detail") or status.get("shortDetail") or status.get("description") or "Scheduled",
+        "gameStatus": status.get("state") or "pre", "homeTeam": _espn_team({**ht, "score": home.get("score")}),
+        "awayTeam": _espn_team({**at, "score": away.get("score")}),
+        "home_team_abbreviation": ht.get("abbreviation"), "away_team_abbreviation": at.get("abbreviation"),
+        "venue": venue.get("fullName"), "schedule_source": "ESPN public scoreboard", "source": "ESPN public scoreboard",
+        "status_state": status.get("state"), "status_completed": bool(status.get("completed")),
+        "home_score": home.get("score"), "away_score": away.get("score")}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _espn_games(game_date: str) -> list[dict]:
+    payload = _espn_request(game_date)
+    rows = [_normalize_espn_event(x) for x in payload.get("events", [])]
+    return [x for x in rows if x]
 
 
 def _season_label(season: int | str) -> str:
@@ -178,7 +255,7 @@ def _normalize_log(row: dict) -> dict:
         except (ValueError, TypeError): return 0.0
     return {"pts":num("PTS"),"reb":num("REB"),"ast":num("AST"),"min":str(row.get("MIN") or "0"),
             "fga":num("FGA"),"fgm":num("FGM"),"fg3a":num("FG3A"),"fg3m":num("FG3M"),
-            "fta":num("FTA"),"ftm":num("FTM"),"fg_pct":num("FG_PCT"),"fg3_pct":num("FG3_PCT"),"ft_pct":num("FT_PCT"),
+            "fta":num("FTA"),"ftm":num("FTM"),"stl":num("STL"),"blk":num("BLK"),"tov":num("TOV"),"fg_pct":num("FG_PCT"),"fg3_pct":num("FG3_PCT"),"ft_pct":num("FT_PCT"),
             "player":{"id":int(row.get("PLAYER_ID") or 0),"full_name":row.get("PLAYER_NAME") or ""},
             "team":team,"game":{"id":str(row.get("GAME_ID") or ""),"date":str(row.get("GAME_DATE") or ""),
                                  "home_team_id":home_id,"visitor_team_id":visitor_id,"matchup":matchup},
@@ -204,19 +281,35 @@ def logs(ids: tuple[int, ...], season: int | str) -> dict:
     return result
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def games_for_date(game_date: str) -> list[dict]:
-    payload = get("scoreboardv3", GameDate=game_date, LeagueID="00")
-    scoreboard = payload.get("scoreboard") or {}
-    games = scoreboard.get("games") or []
-    out = []
-    for g in games:
-        home, away = g.get("homeTeam") or {}, g.get("awayTeam") or {}
-        if not home.get("teamName") or not away.get("teamName"): continue
-        out.append({"id":g.get("gameId"),"gameTimeUTC":g.get("gameTimeUTC"),
-                    "homeTeam":home,"awayTeam":away,"gameStatusText":g.get("gameStatusText"),
-                    "gameStatus":g.get("gameStatus"),"source":"NBA.com ScoreboardV3"})
-    return out
+    """ESPN-first schedule; NBA.com fallback. Empty ESPN slate is a valid response."""
+    try:
+        games = _espn_games(game_date)
+        _diagnostic("Schedule", True, message=f"ESPN · {len(games)} game(s)")
+        return games
+    except ProviderError as espn_error:
+        _diagnostic("ESPN schedule", False, espn_error.status_code, f"{espn_error.category}: {espn_error}")
+    # NBA.com is deliberately secondary: it cannot delay or block ESPN success.
+    try:
+        payload = get("scoreboardv3", GameDate=game_date, LeagueID="00")
+        scoreboard = payload.get("scoreboard") or {}
+        out = []
+        for g in scoreboard.get("games") or []:
+            home, away = g.get("homeTeam") or {}, g.get("awayTeam") or {}
+            if not home.get("teamName") or not away.get("teamName"):
+                continue
+            out.append({"id":str(g.get("gameId") or ""),"gameId":str(g.get("gameId") or ""),
+                "gameTimeUTC":g.get("gameTimeUTC"),"homeTeam":home,"awayTeam":away,
+                "gameStatusText":g.get("gameStatusText"),"gameStatus":g.get("gameStatus"),
+                "schedule_source":"NBA.com ScoreboardV3","source":"NBA.com ScoreboardV3"})
+        _diagnostic("NBA.com schedule", True, message=f"Fallback · {len(out)} game(s)")
+        _diagnostic("Schedule", True, message=f"NBA.com fallback · {len(out)} game(s)")
+        return out
+    except ProviderError as nba_error:
+        _diagnostic("NBA.com schedule", False, nba_error.status_code, f"{nba_error.category}: {nba_error}")
+        raise ProviderError("all_providers_failed",
+            f"ESPN failed and NBA.com fallback failed ({nba_error.category}). Use Refresh to retry.", nba_error.status_code) from nba_error
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -226,6 +319,6 @@ def defensive_logs(team_ids: tuple[int, ...], season: int, limit: int = 15):
 
 
 def clear_provider_cache():
-    for fn in (teams, roster, _all_player_logs, logs, games_for_date, defensive_logs):
+    for fn in (teams, roster, _all_player_logs, logs, games_for_date, _espn_games, defensive_logs):
         try: fn.clear()
         except Exception: pass

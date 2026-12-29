@@ -1,5 +1,6 @@
 """NBA Edge Streamlit entry point with stable page navigation."""
 import hmac
+import os
 from datetime import datetime
 
 import requests
@@ -10,7 +11,7 @@ from urllib3.util.retry import Retry
 import edge_ui
 import slip
 from core import CT, parse_games, normalize_nba_game
-from data_edge import games_for_date, ProviderError
+from data_edge import games_for_date, clear_provider_cache, ProviderError
 
 st.set_page_config(
     page_title="NBA Edge AI",
@@ -21,24 +22,12 @@ st.set_page_config(
 
 st.markdown(
     """<style>
-    [data-testid="stSidebar"]{display:none}
-    .block-container{max-width:900px;padding-bottom:7.6rem!important}
-    .st-key-edge-mobile-nav{position:fixed;z-index:999;left:0;right:0;bottom:0;width:100%;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:rgba(6,12,23,.97);border-top:1px solid #243653;backdrop-filter:blur(14px)}
-    .st-key-edge-mobile-nav [data-testid="stHorizontalBlock"]{
-      max-width:900px;margin:0 auto;gap:5px;display:flex!important;flex-direction:row!important;
-      flex-wrap:nowrap!important;align-items:stretch!important;width:100%!important
-    }
-    .st-key-edge-mobile-nav [data-testid="column"]{
-      min-width:0!important;width:20%!important;flex:1 1 20%!important;
-    }
-    .st-key-edge-mobile-nav button{min-height:46px!important;height:46px!important;
-      font-size:.68rem!important;line-height:1.05!important;padding:3px 1px!important;
-      white-space:normal!important;border-radius:10px!important}
-    .st-key-edge-mobile-nav [data-testid="stPopover"]{width:100%}
-    [data-testid="stBottomBlockContainer"]{padding-bottom:env(safe-area-inset-bottom, 0px)}
+    .block-container{max-width:900px;padding-bottom:2rem!important}
+    [data-testid="stSidebar"]{background:#091426;border-right:1px solid #243653}
+    [data-testid="stSidebar"] button{min-height:46px;border-radius:10px;text-align:left}
     [data-testid="stAppDeployButton"],.stDeployButton{display:none!important}
     #MainMenu,footer{visibility:hidden!important}
-    @media(max-width:430px){.block-container{padding-top:.65rem!important;padding-bottom:6.5rem!important}}
+    @media(max-width:430px){.block-container{padding-top:.65rem!important;padding-left:.65rem!important;padding-right:.65rem!important}}
     </style>""",
     unsafe_allow_html=True,
 )
@@ -48,7 +37,7 @@ st.markdown(
 # Trim accidental whitespace from the Streamlit secret/input, which commonly
 # happens when copying credentials on mobile.
 try:
-    configured_password = str(st.secrets.get("APP_PASSWORD", "") or "").strip()
+    configured_password = str(st.secrets.get("APP_PASSWORD", "") or os.getenv("APP_PASSWORD", "")).strip()
 except Exception:
     configured_password = ""
 
@@ -109,6 +98,18 @@ def fetch_odds(key: str):
 NAV = ["Today", "Players", "Matchups", "Injuries", "Scenarios", "Results", "Settings", "Slip checker"]
 if st.session_state.get("edge_nav") not in NAV:
     st.session_state.edge_nav = "Today"
+# Streamlit's native sidebar toggle is the actual top-left hamburger control.
+# The sidebar starts collapsed and its radio navigation works on touch and desktop.
+with st.sidebar:
+    st.markdown("## 🏀 NBA EDGE AI")
+    st.caption("NAVIGATION")
+    selected_page = st.radio("APPLICATION SECTIONS", NAV,
+        index=NAV.index(st.session_state.edge_nav), key="edge_sidebar_nav", label_visibility="collapsed")
+    if selected_page != st.session_state.edge_nav:
+        st.session_state.edge_nav = selected_page
+        st.rerun()
+    st.divider()
+    st.caption("NBA EDGE · DATA WORKSPACE")
 page = st.session_state.edge_nav
 today = datetime.now(CT).date()
 
@@ -119,51 +120,38 @@ elif page in ("Settings", "Results"):
     edge_ui.render([], today, page)
 else:
     day = st.date_input("GAME DATE", value=today, key="edge_selected_date")
-    # Keep startup independent from optional sportsbook services. NBA schedule
-    # retrieval is bounded to a short timeout; the app always renders an
-    # actionable page even when NBA.com is unavailable from the cloud host.
-    schedule_events = []
-    schedule_error = None
-    try:
-        with st.spinner("Loading NBA schedule..."):
-            schedule_rows = games_for_date(day.isoformat())
-            schedule_events = [x for x in (normalize_nba_game(row) for row in schedule_rows) if x]
-    except ProviderError as exc:
-        schedule_error = str(exc)
-    except Exception as exc:
-        # Avoid a blank page for unexpected provider/parsing failures. Details
-        # stay in server logs; the user receives a safe diagnostic.
-        schedule_error = f"NBA schedule could not be loaded ({type(exc).__name__})."
+    # Never call an external schedule provider during the first authenticated
+    # page render. The app shell and navigation must load independently.
+    schedule_key = f"edge_schedule_{day.isoformat()}"
+    if schedule_key not in st.session_state:
+        st.session_state[schedule_key] = None
 
-    if schedule_error:
-        st.warning(schedule_error)
-        st.info("Your password was accepted. The schedule provider did not respond. Try Refresh, or check Settings → Diagnostics.")
-        if st.button("Retry NBA schedule", key="edge_retry_schedule", use_container_width=True):
+    schedule_events = st.session_state[schedule_key]
+    if schedule_events is None:
+        st.info("NBA schedule has not been loaded yet. The app is ready; load games when you need them.")
+        if st.button("Load NBA schedule", key="edge_load_schedule", use_container_width=True):
             try:
-                games_for_date.clear()
-            except Exception:
-                pass
-            st.rerun()
-    elif not schedule_events:
-        st.info("No NBA games were returned for this date. This may be an off day or the provider returned an empty schedule.")
-
-    # No sportsbook API call is made automatically during startup. This avoids
-    # an optional odds request holding the entire mobile app behind a spinner.
-    events = schedule_events
-    edge_ui.render(events, day, page)
-
-# Navigation is rendered exactly once per run in a fixed mobile-safe footer.
-with st.container(key="edge-mobile-nav"):
-    cols = st.columns(5)
-    items = [("Today", "⌂"), ("Players", "♙"), ("Matchups", "◎"), ("Injuries", "+")]
-    for col, (label, icon) in zip(cols[:4], items):
-        with col:
-            if st.button(f"{icon}\n{label}", key=f"edge_nav_{label.lower()}", use_container_width=True, type="primary" if page == label else "secondary"):
-                st.session_state.edge_nav = label
+                with st.spinner("Loading NBA schedule..."):
+                    schedule_rows = games_for_date(day.isoformat())
+                    schedule_events = [
+                        x for x in (normalize_nba_game(row) for row in schedule_rows) if x
+                    ]
+                st.session_state[schedule_key] = schedule_events
                 st.rerun()
-    with cols[4]:
-        with st.popover("••• More", use_container_width=True):
-            for label in ("Scenarios", "Results", "Settings", "Slip checker"):
-                if st.button(label, key=f"edge_nav_more_{label.lower().replace(' ', '_')}", use_container_width=True):
-                    st.session_state.edge_nav = label
-                    st.rerun()
+            except ProviderError as exc:
+                st.error(f"NBA schedule unavailable: {exc}")
+            except Exception as exc:
+                st.error(f"NBA schedule could not be loaded ({type(exc).__name__}).")
+        schedule_events = []
+    else:
+        st.caption(f"Schedule loaded for {day.isoformat()}.")
+        if st.button("Refresh NBA schedule", key="edge_refresh_schedule", use_container_width=True):
+            clear_provider_cache()
+            st.session_state[schedule_key] = None
+            st.rerun()
+        if not schedule_events:
+            st.info("No NBA games were returned for this date.")
+
+    # Optional sportsbook odds are intentionally not fetched automatically.
+    edge_ui.render(schedule_events or [], day, page)
+

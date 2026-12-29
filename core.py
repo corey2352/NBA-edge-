@@ -105,33 +105,42 @@ def parse_props(event, market):
 
 
 def normalize_nba_game(row):
-    """Convert NBA.com ScoreboardV3 records into the event shape used by the UI."""
-    from datetime import datetime, timezone
+    """Normalize ESPN or NBA.com scoreboard records to the existing event shape."""
+    from datetime import timezone
     home, away = row.get("homeTeam") or {}, row.get("awayTeam") or {}
-    home_name = home.get("teamName") or home.get("teamCity", "") + " " + home.get("teamName", "")
-    away_name = away.get("teamName") or away.get("teamCity", "") + " " + away.get("teamName", "")
-    # ScoreboardV3 may expose full teamCity + teamName separately.
-    if home.get("teamCity") and home_name and home_name == home.get("teamName"):
-        home_name = f"{home['teamCity']} {home['teamName']}"
-    if away.get("teamCity") and away_name and away_name == away.get("teamName"):
-        away_name = f"{away['teamCity']} {away['teamName']}"
+    home_name = home.get("displayName") or home.get("teamName") or ""
+    away_name = away.get("displayName") or away.get("teamName") or ""
+    if home.get("teamCity") and home_name == home.get("teamName"):
+        home_name = f"{home['teamCity']} {home_name}"
+    if away.get("teamCity") and away_name == away.get("teamName"):
+        away_name = f"{away['teamCity']} {away_name}"
     if not home_name or not away_name:
         return None
     raw_start = row.get("gameTimeUTC") or row.get("gameEt") or row.get("gameTime")
     if raw_start:
         try:
             start = datetime.fromisoformat(str(raw_start).replace("Z", "+00:00"))
-            if start.tzinfo is None: start = start.replace(tzinfo=timezone.utc)
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
         except ValueError:
-            start = datetime.now(timezone.utc)
+            return None
     else:
         raw_date = str(row.get("gameDate") or row.get("gameDateEst") or "")[:10]
-        if not raw_date: return None
+        if not raw_date:
+            return None
         start = datetime.fromisoformat(raw_date).replace(tzinfo=timezone.utc)
     status = row.get("gameStatusText") or row.get("gameStatus") or "Scheduled"
-    return {"id":row.get("gameId") or row.get("id"),"commence_time":start.isoformat(),
-            "home_team":home_name,"away_team":away_name,"bookmakers":[],
-            "schedule_status":str(status),"schedule_source":"NBA.com ScoreboardV3"}
+    home_abbr = home.get("teamTricode") or home.get("abbreviation") or row.get("home_team_abbreviation")
+    away_abbr = away.get("teamTricode") or away.get("abbreviation") or row.get("away_team_abbreviation")
+    return {"id":str(row.get("gameId") or row.get("id") or ""),
+            "commence_time":start.isoformat(), "home_team":home_name, "away_team":away_name,
+            "home_team_abbreviation":home_abbr, "away_team_abbreviation":away_abbr,
+            "home_score":home.get("score", row.get("home_score")),
+            "away_score":away.get("score", row.get("away_score")),
+            "venue":row.get("venue"), "bookmakers":[], "schedule_status":str(status),
+            "schedule_state":row.get("status_state") or row.get("gameStatus"),
+            "schedule_completed":row.get("status_completed"),
+            "schedule_source":row.get("schedule_source") or row.get("source") or ("NBA.com ScoreboardV3" if row.get("gameId") else "Schedule provider")}
 
 
 # Backward-compatible alias for old tests and external integrations.
