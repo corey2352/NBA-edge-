@@ -62,3 +62,24 @@ python -m py_compile app.py core.py data_edge.py edge_ui.py engine.py props.py s
 ```
 
 The automated tests use mocked NBA.com responses. Passing tests prove parsing and internal behavior only; they do not prove NBA.com will allow requests from your deployed host.
+
+
+## Password/login troubleshooting
+
+The login now uses an explicit **Unlock NBA Edge** submit button and trims accidental
+leading/trailing whitespace from the password and configured secret. If login still
+does not unlock:
+
+1. Open Streamlit Cloud → your app → **Manage app** → **Settings** → **Secrets**.
+2. Confirm the secret name is exactly `APP_PASSWORD` (case-sensitive).
+3. Set it as a quoted TOML string, for example `APP_PASSWORD = "your chosen password"`.
+4. Save and reboot the app. Enter the same password and tap **Unlock NBA Edge**.
+5. If the password is accepted but the page takes too long, check **Manage app → Logs**.
+   NBA.com and optional odds requests now have shorter timeouts; a provider failure should
+   show an error instead of waiting through multiple long retries.
+
+Do not paste your real password into chat, GitHub, screenshots, or source files.
+
+## Startup responsiveness hotfix (2026-12-29)
+
+The post-login startup path now requests the NBA.com schedule before optional odds data. NBA.com and Odds API requests use short connect/read timeouts and do not perform automatic retries during initial page rendering. This prevents an unavailable optional odds provider or slow NBA.com response from holding the whole app in a long retry cycle after the password is accepted. Provider failures remain visible as diagnostics; this does not bypass authentication or fabricate games. The deployed Streamlit Cloud app still needs a live verification because this environment cannot run Streamlit or reach NBA.com.

@@ -44,31 +44,44 @@ st.markdown(
 )
 
 # Authentication gate. Password is never printed or placed in a URL.
-password = st.secrets.get("APP_PASSWORD")
-if not password:
-    st.error("Add APP_PASSWORD in Streamlit Secrets, then reload.")
+# Use a form so the app only checks the password after an explicit submit.
+# Trim accidental whitespace from the Streamlit secret/input, which commonly
+# happens when copying credentials on mobile.
+try:
+    configured_password = str(st.secrets.get("APP_PASSWORD", "") or "").strip()
+except Exception:
+    configured_password = ""
+
+if not configured_password:
+    st.error("APP_PASSWORD is missing from Streamlit Cloud → App settings → Secrets.")
+    st.info('Add a line such as APP_PASSWORD = "your-password" and save, then reboot the app.')
     st.stop()
+
 if not st.session_state.get("edge_authenticated", False):
     st.markdown("## 🏀 NBA EDGE AI")
     st.caption("SECURE PLAYER PROJECTION WORKSPACE")
-    entry = st.text_input("APP PASSWORD", type="password", key="edge_password_entry")
-    if entry and hmac.compare_digest(entry.encode(), str(password).encode()):
-        st.session_state.edge_authenticated = True
-        st.rerun()
-    elif entry:
-        st.error("That password didn't match.")
+    with st.form("edge_login_form", clear_on_submit=False):
+        entry = st.text_input("APP PASSWORD", type="password", key="edge_password_entry")
+        submitted = st.form_submit_button("Unlock NBA Edge", use_container_width=True)
+    if submitted:
+        supplied_password = str(entry or "").strip()
+        if hmac.compare_digest(supplied_password.encode("utf-8"), configured_password.encode("utf-8")):
+            st.session_state.edge_authenticated = True
+            st.rerun()
+        else:
+            st.error("That password didn't match. Check the APP_PASSWORD value in Streamlit Secrets.")
     st.stop()
 
 
 @st.cache_data(ttl=900, show_spinner="Loading NBA games and market lines")
 def fetch_odds(key: str):
     retry = Retry(
-        total=2,
-        connect=2,
-        read=2,
-        status=2,
-        backoff_factor=0.4,
-        status_forcelist=(429, 500, 502, 503, 504),
+        total=0,
+        connect=0,
+        read=0,
+        status=0,
+        backoff_factor=0.3,
+        status_forcelist=(500, 502, 503, 504),
         allowed_methods=frozenset(["GET"]),
         respect_retry_after_header=True,
     )
@@ -77,7 +90,7 @@ def fetch_odds(key: str):
     response = session.get(
         "https://api.the-odds-api.com/v4/sports/basketball_nba/odds",
         params={"apiKey": key, "regions": "us", "markets": "spreads,totals"},
-        timeout=(5, 20),
+        timeout=(2, 5),
     )
     if response.status_code == 401:
         raise RuntimeError("The Odds API rejected the configured key (HTTP 401). Check ODDS_API_KEY in Streamlit Secrets.")
@@ -106,50 +119,37 @@ elif page in ("Settings", "Results"):
     edge_ui.render([], today, page)
 else:
     day = st.date_input("GAME DATE", value=today, key="edge_selected_date")
-    odds_events = []
-    odds_error = None
-    fetched = None
-    remaining = None
-    try:
-        odds_key = str(st.secrets.get("ODDS_API_KEY", "")).strip()
-        if odds_key:
-            odds_events, fetched, remaining = fetch_odds(odds_key)
-            odds_events = [e for e in odds_events if any(g["start"].date() == day for g in parse_games([e], day))]
-        else:
-            odds_error = "ODDS_API_KEY is not configured; schedule can still load without sportsbook markets."
-    except (requests.RequestException, RuntimeError, ValueError) as exc:
-        odds_error = f"Sportsbook market data unavailable: {exc}"
-
-    # Schedule is a separate feed: do not make the existence of a game depend on odds.
+    # Keep startup independent from optional sportsbook services. NBA schedule
+    # retrieval is bounded to a short timeout; the app always renders an
+    # actionable page even when NBA.com is unavailable from the cloud host.
     schedule_events = []
     schedule_error = None
     try:
-        schedule_rows = games_for_date(day.isoformat())
-        schedule_events = [x for x in (normalize_nba_game(row) for row in schedule_rows) if x]
+        with st.spinner("Loading NBA schedule..."):
+            schedule_rows = games_for_date(day.isoformat())
+            schedule_events = [x for x in (normalize_nba_game(row) for row in schedule_rows) if x]
     except ProviderError as exc:
         schedule_error = str(exc)
+    except Exception as exc:
+        # Avoid a blank page for unexpected provider/parsing failures. Details
+        # stay in server logs; the user receives a safe diagnostic.
+        schedule_error = f"NBA schedule could not be loaded ({type(exc).__name__})."
 
-    # Join odds onto the schedule by the exact home/away team pairing.
-    odds_by_pair = {(e.get("home_team"), e.get("away_team")): e for e in odds_events}
-    events = []
-    for scheduled in schedule_events:
-        market = odds_by_pair.get((scheduled["home_team"], scheduled["away_team"]))
-        if market:
-            scheduled = {**scheduled, **market, "schedule_source": "NBA.com schedule + The Odds API markets"}
-        events.append(scheduled)
-    # If NBA.com schedule is unavailable, retain odds-only games rather than showing an empty page.
-    if not events:
-        events = odds_events
-
-    if fetched:
-        st.caption(
-            f"Odds refreshed {fetched:%b %d · %I:%M %p CT} · cached market data · "
-            f"credits remaining: {remaining if remaining is not None else 'not supplied'}"
-        )
-    elif odds_error:
-        st.caption(odds_error)
     if schedule_error:
-        st.caption(f"Schedule fallback unavailable: {schedule_error}")
+        st.warning(schedule_error)
+        st.info("Your password was accepted. The schedule provider did not respond. Try Refresh, or check Settings → Diagnostics.")
+        if st.button("Retry NBA schedule", key="edge_retry_schedule", use_container_width=True):
+            try:
+                games_for_date.clear()
+            except Exception:
+                pass
+            st.rerun()
+    elif not schedule_events:
+        st.info("No NBA games were returned for this date. This may be an off day or the provider returned an empty schedule.")
+
+    # No sportsbook API call is made automatically during startup. This avoids
+    # an optional odds request holding the entire mobile app behind a spinner.
+    events = schedule_events
     edge_ui.render(events, day, page)
 
 # Navigation is rendered exactly once per run in a fixed mobile-safe footer.

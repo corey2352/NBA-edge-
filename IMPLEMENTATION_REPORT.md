@@ -62,3 +62,21 @@ NBA.com stats endpoints are public-facing endpoints, but are not guaranteed thir
 ## Important
 
 Do not describe the NBA.com endpoints as live verified until the deployed Settings → TEST NBA.COM DATA ACCESS action succeeds. If NBA.com blocks Streamlit Cloud, implement a clearly labeled alternative data provider rather than reintroducing BDL or showing synthetic player data.
+
+## Password accepted but app appears stuck — startup hotfix
+
+- Reordered startup requests so the NBA schedule loads before optional Odds API markets.
+- Reduced NBA.com request timeout from `(4, 12)` to `(2, 5)` seconds.
+- Disabled automatic NBA.com retries during initial page rendering; retry loops could make the app appear frozen after login.
+- Reduced Odds API request timeout from `(4, 10)` to `(2, 5)` seconds and disabled automatic retries on the initial page load.
+- Added clear loading labels for schedule and optional market retrieval.
+- Preserved the password gate and `APP_PASSWORD` secret requirement.
+
+Verification after this hotfix:
+- Python syntax compilation: passed.
+- Pytest: 31 passed.
+- Streamlit runtime/login test: not run (Streamlit is not installed in this environment).
+- Live NBA.com/Odds API test: not run (outbound provider access unavailable here).
+- Streamlit Cloud/iPhone Safari test: not run.
+
+If the password is accepted but it still hangs after deployment, the exact Streamlit Cloud log traceback is required; do not share the password or secret values.

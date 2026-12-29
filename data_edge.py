@@ -53,9 +53,11 @@ class ProviderError(RuntimeError):
 
 def _session():
     s = requests.Session()
-    retry = Retry(total=2, connect=2, read=1, status=2, backoff_factor=.6,
-                  status_forcelist=(429,500,502,503,504), allowed_methods=frozenset(["GET"]),
-                  respect_retry_after_header=True, raise_on_status=False)
+    # Keep first-page startup responsive on Streamlit Cloud. A manual refresh
+    # can retry; automatic retries here previously made login look frozen.
+    retry = Retry(total=0, connect=0, read=0, status=0, backoff_factor=0,
+                  status_forcelist=(), allowed_methods=frozenset(["GET"]),
+                  respect_retry_after_header=False, raise_on_status=False)
     adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
     s.mount("https://", adapter)
     return s
@@ -87,7 +89,7 @@ def get(endpoint: str, **params: Any) -> dict:
     """Call a public NBA.com stats endpoint; never requires an API key."""
     endpoint = endpoint.strip("/")
     try:
-        response = _SESSION.get(BASE + endpoint, params=params, headers=HEADERS, timeout=(8, 35))
+        response = _SESSION.get(BASE + endpoint, params=params, headers=HEADERS, timeout=(1, 2))
     except requests.Timeout as exc:
         raise ProviderError("timeout", f"NBA.com timed out while requesting {endpoint}.") from exc
     except requests.RequestException as exc:
