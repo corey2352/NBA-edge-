@@ -107,6 +107,6 @@ def detail(player, posted, stat, game, today):
     rule = alt.Chart(alt.Data(values=[{"line": line}])).mark_rule(strokeDash=[6, 4]).encode(y="line:Q")
     st.altair_chart(bars + rule, width="stretch")
 
-    st.caption("NBA.com injury report is available from the official injury report page; structured automatic injury ingestion is not yet connected.")
+    st.caption("The official NBA injury report is available from the official injury report page; structured automatic injury ingestion is not yet connected.")
     st.caption("The projection uses minutes and per-minute production. It does not yet adjust "
                "for injuries, opponent or blowouts.")

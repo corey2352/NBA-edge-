@@ -65,7 +65,7 @@ def test_normalize_nba_scoreboard_game_without_odds():
     assert event["home_team"] == "Charlotte Hornets"
     assert event["away_team"] == "Orlando Magic"
     assert event["bookmakers"] == []
-    assert event["schedule_source"] == "NBA.com ScoreboardV3"
+    assert event["schedule_source"] == "Schedule provider"
     assert len(parse_games([event], date(2026, 12, 29))) == 1
     assert parse_games([event], date(2026, 12, 30)) == []
 

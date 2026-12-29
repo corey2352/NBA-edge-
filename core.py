@@ -105,7 +105,7 @@ def parse_props(event, market):
 
 
 def normalize_nba_game(row):
-    """Normalize ESPN or NBA.com scoreboard records to the existing event shape."""
+    """Normalize schedule records to the existing event shape."""
     from datetime import timezone
     if not isinstance(row, dict):
         return None
@@ -145,7 +145,7 @@ def normalize_nba_game(row):
             "odds_api_event_id":row.get("odds_api_event_id"), "schedule_status":str(status),
             "schedule_state":row.get("status_state") or row.get("gameStatus"),
             "schedule_completed":row.get("status_completed"),
-            "schedule_source":row.get("schedule_source") or row.get("source") or ("NBA.com ScoreboardV3" if row.get("gameId") else "Schedule provider")}
+            "schedule_source":row.get("schedule_source") or row.get("source") or "Schedule provider"}
 
 
 # Backward-compatible alias for old tests and external integrations.

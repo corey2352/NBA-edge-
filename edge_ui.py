@@ -2,7 +2,7 @@
 from datetime import datetime
 import streamlit as st
 from core import STATS, parse_games
-from data_edge import teams, roster, logs, defensive_logs, ProviderError, get, TEAM_BY_NAME, clear_provider_cache
+from data_edge import teams, roster, logs, defensive_logs, ProviderError, clear_provider_cache
 from engine import project_team, game_favors_detail, defensive_profile, position, market_probability
 
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
@@ -86,7 +86,7 @@ def render(events, today, page):
                           else 'Sportsbook lines unavailable')
             selection_tag = 'SELECTED' if label == default else 'NBA'
             _card(f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div><b>{_safe(scheduled_event["away_team"])} @ {_safe(scheduled_event["home_team"])}</b><div class="edge-kicker">{time_label} · {_safe(line_label)}</div></div><span class="edge-pill">{selection_tag}</span></div>')
-            if st.button(f"OPEN · {scheduled_event['away_team']} at {scheduled_event['home_team']}", key=f"edge_schedule_open_{scheduled_event.get('id', label)}", use_container_width=True):
+            if st.button(f"OPEN · {scheduled_event['away_team']} at {scheduled_event['home_team']}", key=f"edge_schedule_open_{scheduled_event.get('id', label)}", width="stretch"):
                 st.session_state.edge_game = label
                 st.session_state.edge_game_picker = label
                 st.session_state.edge_detail_id = None
@@ -113,25 +113,25 @@ def render(events, today, page):
         mapping = {t['full_name']: t['id'] for t in allteams}
         missing = [name for name in (event['away_team'], event['home_team']) if name not in mapping]
         if missing:
-            raise ProviderError("team_mapping", "NBA.com team directory did not match: " + ", ".join(missing))
+            raise ProviderError("team_mapping", "Team directory did not match: " + ", ".join(missing))
         tids = [mapping[event['away_team']], mapping[event['home_team']]]
         players = roster(tuple(tids), season)
         if not players:
             _game_header(event, game)
-            st.warning('NBA.com returned no roster players for either team. Check NBA.com endpoint availability and selected season.')
+            st.warning('ESPN returned no roster players for either team. Check ESPN availability and selected season.')
             return
     except ProviderError as exc:
         _game_header(event, game)
         st.error(f'Player roster unavailable: {exc}')
         if exc.category == 'blocked':
-            st.info("NBA.com may be blocking requests from this Streamlit Cloud host. No Ball Don't Lie API key or subscription is used by this data source.")
+            st.info("ESPN may be blocking requests from this Streamlit Cloud host. No Ball Don't Lie API key or subscription is used by this data source.")
         return
     except Exception as exc:
         _game_header(event, game)
         st.error(f'Player roster could not be loaded ({type(exc).__name__}). Check the provider connection and team mapping.')
         return
 
-    # Keep roster visibility even if NBA.com historical stats are blocked.
+    # Keep roster visibility even if ESPN historical stats are blocked.
     try:
         hist = logs(tuple(p['id'] for p in players), season)
         stats_status = 'Historical player logs loaded.'
@@ -185,7 +185,7 @@ def _today(event, game, team_rows, tids):
         <div><div class="edge-kicker">STARTERS</div><b>{_safe(favors['starters'])}</b></div><div><div class="edge-kicker">BENCH</div><b>{_safe(favors['bench'])}</b></div></div>
         <div class="edge-rule"></div><small>{_safe(favors['reason'])}</small>''')
     st.caption('Game environment is not an individual player-vs-line recommendation. Starter roles are inferred from recent minutes, not confirmed lineups.')
-    if st.button('OPEN COMPLETE PLAYER BREAKDOWN', type='primary', use_container_width=True, key='edge_open_all_players'):
+    if st.button('OPEN COMPLETE PLAYER BREAKDOWN', type='primary', width="stretch", key='edge_open_all_players'):
         st.session_state.edge_nav = 'Players'; st.rerun()
     st.subheader('TEAM PLAYER COVERAGE')
     st.write(f"{sum(len(x) for x in team_rows.values())} players returned by the current roster provider across both teams.")
@@ -216,7 +216,7 @@ def _players(rows, event):
         status = _safe(r['status'].upper()); m = _fmt(r['minutes']) if r['base']['n'] else '—'
         _card(f'''<div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div><b>{name}</b><div class="edge-kicker">{_safe(r['position'])} · {role} · {status}</div></div><div class="edge-pill">{m} MIN</div></div>
         <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-top:9px">{''.join(f'<div class="edge-stat"><small>{s}</small><b>{_fmt(r["stats"].get(s)) if r["base"]["n"] else "—"}</b></div>' for s in ('PTS','REB','AST','PRA'))}</div>''')
-        if st.button(f'VIEW PLAYER · {_name(p)}', key=f"edge_open_player_{p['id']}", use_container_width=True):
+        if st.button(f'VIEW PLAYER · {_name(p)}', key=f"edge_open_player_{p['id']}", width="stretch"):
             st.session_state.edge_detail_id = p['id']; st.rerun()
 
 
@@ -252,7 +252,7 @@ def _player_detail(r, event):
         table.append({'STAT':stat,'BASE':round(sum(b['rates'][x] * b['minutes'] for x in STATS[stat]),1) if b['n'] else '—',
                       'FINAL':round(r['stats'][stat],1) if b['n'] else '—','COLD':round(r['scenarios']['cold'][stat],1) if b['n'] else '—',
                       'BLOWOUT':round(r['scenarios']['blowout'][stat],1) if b['n'] else '—','COMBINED':round(r['scenarios']['combined'][stat],1) if b['n'] else '—'})
-    st.dataframe(table, hide_index=True, use_container_width=True)
+    st.dataframe(table, hide_index=True, width="stretch")
     st.markdown('### OPPORTUNITY BREAKDOWN')
     cols = st.columns(3)
     cols[0].metric('Baseline minutes', _fmt(b['minutes'] if b['n'] else None)); cols[1].metric('Final minutes', _fmt(r['minutes'] if b['n'] else None), f"{r['minutes']-b['minutes']:+.1f}" if b['n'] else 'no data'); cols[2].metric('Blowout minutes', _fmt(r['blow_minutes'] if b['n'] else None))
@@ -265,7 +265,7 @@ def _player_detail(r, event):
     for label, games in b['splits'].items():
         if games:
             split_rows.append({'SAMPLE':label,'GAMES':len(games),'PTS':round(sum(g.get('pts',0) for g in games)/len(games),1),'REB':round(sum(g.get('reb',0) for g in games)/len(games),1),'AST':round(sum(g.get('ast',0) for g in games)/len(games),1)})
-    if split_rows: st.dataframe(split_rows, hide_index=True, use_container_width=True)
+    if split_rows: st.dataframe(split_rows, hide_index=True, width="stretch")
     else: st.info('No usable historical game logs.')
     st.markdown('### WHY THIS PROJECTION?')
     st.write(f"The baseline uses the player's recent per-minute production rates across {b['n']} games, weighted recent minutes, then applies the modeled rotation minutes, a conservative injury opportunity proxy, a capped positional adjustment when available, and a small game-total environment adjustment.")
@@ -283,11 +283,11 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
         for pos in ('PG','SG','SF','PF','C'):
             m=prof.get(pos,{})
             matrix.append({'POS':pos,**{s:(f"{m[s]['pct']:+.1f}%" if s in m and m[s]['pct'] is not None else '—') for s in ('PTS','REB','AST','PRA','PR','PA','RA')}})
-        st.dataframe(matrix,hide_index=True,use_container_width=True)
+        st.dataframe(matrix,hide_index=True,width="stretch")
         for pos in ('PG','SG','SF','PF','C'):
             if pos in prof:
                 with st.expander(f'{pos} · detailed comparison'):
-                    st.dataframe([{'STAT':s,'ALLOW':round(v['allowed'],1),'REFERENCE':round(v['league'],1),'DIFF':round(v['difference'],1),'DIFF %':round(v['pct'],1),'N':v['n'],'REF N':v['league_n']} for s,v in prof[pos].items()],hide_index=True,use_container_width=True)
+                    st.dataframe([{'STAT':s,'ALLOW':round(v['allowed'],1),'REFERENCE':round(v['league'],1),'DIFF':round(v['difference'],1),'DIFF %':round(v['pct'],1),'N':v['n'],'REF N':v['league_n']} for s,v in prof[pos].items()],hide_index=True,width="stretch")
 
 
 def _injuries(players, team_rows, statuses, restrictions):
@@ -297,7 +297,7 @@ def _injuries(players, team_rows, statuses, restrictions):
         pid=p['id']; c1,c2=st.columns([2,1])
         c1.selectbox(f"{_name(p)} · availability",['active','questionable','out','returning'],key=f'edge_status_{pid}')
         c2.number_input(f"Minutes cap · {pid}",0,48,48,key=f'edge_cap_{pid}')
-    if st.button('RECALCULATE TEAM',type='primary',use_container_width=True,key='edge_recalculate_team'): st.rerun()
+    if st.button('RECALCULATE TEAM',type='primary',width="stretch",key='edge_recalculate_team'): st.rerun()
     _team_table(team_rows)
 
 
@@ -310,16 +310,16 @@ def _scenarios(players, team_rows, statuses, restrictions):
         st.dataframe([{'PLAYER':_name(r['player']),'STATUS':r['status'],'MIN':round(r['minutes'],1) if r['base']['n'] else '—',
                        'PTS':round(r['scenarios'][scenario]['PTS'],1) if r['base']['n'] else '—','REB':round(r['scenarios'][scenario]['REB'],1) if r['base']['n'] else '—',
                        'AST':round(r['scenarios'][scenario]['AST'],1) if r['base']['n'] else '—','PRA':round(r['scenarios'][scenario]['PRA'],1) if r['base']['n'] else '—'}
-                      for r in rows],hide_index=True,use_container_width=True)
+                      for r in rows],hide_index=True,width="stretch")
         st.caption(f"Scenario: {scenario}. Cold/hot efficiency estimates are based on observed player-level variation; blowout is a role-based minute heuristic.")
         st.markdown('**Largest modeled opportunity changes**')
         ranked=sorted(rows,key=lambda r:r['minutes']-r['base']['minutes'],reverse=True)
-        st.dataframe([{'PLAYER':_name(r['player']),'BASE MIN':round(r['base']['minutes'],1),'FINAL MIN':round(r['minutes'],1),'MIN Δ':round(r['minutes']-r['base']['minutes'],1) if r['base']['n'] else '—','PTS':round(r['stats']['PTS'],1) if r['base']['n'] else '—','PRA':round(r['stats']['PRA'],1) if r['base']['n'] else '—'} for r in ranked[:8]],hide_index=True,use_container_width=True)
+        st.dataframe([{'PLAYER':_name(r['player']),'BASE MIN':round(r['base']['minutes'],1),'FINAL MIN':round(r['minutes'],1),'MIN Δ':round(r['minutes']-r['base']['minutes'],1) if r['base']['n'] else '—','PTS':round(r['stats']['PTS'],1) if r['base']['n'] else '—','PRA':round(r['stats']['PRA'],1) if r['base']['n'] else '—'} for r in ranked[:8]],hide_index=True,width="stretch")
 
 
 def _team_table(team_rows):
     for tid, rows in team_rows.items():
-        st.dataframe([{'PLAYER':_name(r['player']),'POS':r['position'],'STATUS':r['status'],'MIN':round(r['minutes'],1) if r['base']['n'] else '—','PTS':round(r['stats']['PTS'],1) if r['base']['n'] else '—','REB':round(r['stats']['REB'],1) if r['base']['n'] else '—','AST':round(r['stats']['AST'],1) if r['base']['n'] else '—','PRA':round(r['stats']['PRA'],1) if r['base']['n'] else '—'} for r in rows],hide_index=True,use_container_width=True)
+        st.dataframe([{'PLAYER':_name(r['player']),'POS':r['position'],'STATUS':r['status'],'MIN':round(r['minutes'],1) if r['base']['n'] else '—','PTS':round(r['stats']['PTS'],1) if r['base']['n'] else '—','REB':round(r['stats']['REB'],1) if r['base']['n'] else '—','AST':round(r['stats']['AST'],1) if r['base']['n'] else '—','PRA':round(r['stats']['PRA'],1) if r['base']['n'] else '—'} for r in rows],hide_index=True,width="stretch")
         st.caption(f"Allocated minutes: {sum(r['minutes'] for r in rows):.1f} / 240 (available historical rotation only)")
 
 
@@ -332,8 +332,8 @@ def _settings():
             configured = False
         st.write(f"**{label}:** {'Configured' if configured else 'Not configured'}")
     st.markdown("#### Provider status & diagnostics")
-    st.caption("Schedule uses ESPN first and NBA.com ScoreboardV3 as fallback. Roster and historical player logs are independent NBA.com requests; failures do not block the schedule interface.")
-    if st.button('TEST SCHEDULE PROVIDERS', key='edge_test_nba_access', use_container_width=True):
+    st.caption("Schedule and odds come from The Odds API. Roster and historical player logs are ESPN requests; failures do not block the schedule interface.")
+    if st.button('TEST SCHEDULE PROVIDER', key='edge_test_nba_access', width="stretch"):
         try:
             from datetime import date
             try:
@@ -353,12 +353,12 @@ def _settings():
     if diagnostics:
         st.dataframe([{"PROVIDER":v.get("provider"),"OK":v.get("ok"),"HTTP":v.get("status_code") or "—",
                        "LAST UPDATE":v.get("updated"),"DETAIL":v.get("message")} for v in diagnostics.values()],
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
     else:
         st.info('No provider requests have run in this session yet.')
     st.markdown('[Official NBA injury report](https://www.nba.com/players/injury-report)')
     st.info('Automatic structured injury/news ingestion is not implemented. Manual availability overrides remain available. Usage rate and opportunity fields such as rebound chances, potential assists, touches and drives are not supplied by the current historical-log adapter and are shown as unavailable rather than inferred.')
-    st.write('Cache TTLs: ESPN/NBA schedule 5 min; rosters 1 hour; player game logs 6 hours; team directory 24 hours.')
+    st.write('Cache TTLs: Odds API schedule 10 min; rosters 1 hour; player game logs 1 hour; team directory 24 hours.')
     if st.button('CLEAR CACHED DATA', key='edge_clear_cache'):
         clear_provider_cache()
         st.cache_data.clear()

@@ -51,7 +51,7 @@ if not st.session_state.get("edge_authenticated", False):
     st.caption("SECURE PLAYER PROJECTION WORKSPACE")
     with st.form("edge_login_form", clear_on_submit=False):
         entry = st.text_input("APP PASSWORD", type="password", key="edge_password_entry")
-        submitted = st.form_submit_button("Unlock NBA Edge", use_container_width=True)
+        submitted = st.form_submit_button("Unlock NBA Edge", width="stretch")
     if submitted:
         supplied_password = str(entry or "").strip()
         if hmac.compare_digest(supplied_password.encode("utf-8"), configured_password.encode("utf-8")):
@@ -126,40 +126,25 @@ else:
     if schedule_key not in st.session_state:
         st.session_state[schedule_key] = None
 
-    schedule_events = st.session_state[schedule_key]
-    if schedule_events is None:
+    schedule_events = None
+    if st.session_state[schedule_key] is None:
         st.info("NBA schedule has not been loaded yet. The app is ready; load games when you need them.")
-        if st.button("Load NBA schedule", key="edge_load_schedule", use_container_width=True):
-            try:
-                with st.spinner("Loading NBA schedule..."):
-                    try:
-                        odds_key = str(st.secrets.get("ODDS_API_KEY", "") or os.getenv("ODDS_API_KEY", "")).strip()
-                    except Exception:
-                        odds_key = str(os.getenv("ODDS_API_KEY", "")).strip()
-                    schedule_rows = games_for_date(day.isoformat())
-                    schedule_events = [
-                        x for x in (normalize_nba_game(row) for row in schedule_rows) if x
-                    ]
-                st.session_state[schedule_key] = schedule_events
-                st.rerun()
-            except ProviderError as exc:
-                st.error(f"NBA schedule unavailable: {exc}")
-                st.caption("Open Settings → Provider status & diagnostics to see each provider response separately. The error above now includes ESPN, The Odds API (if configured), and NBA.com outcomes.")
-            except Exception as exc:
-                # Keep the exception class visible, but include a bounded message
-                # so an unexpected provider/schema error is actionable in Cloud logs.
-                detail = str(exc).strip()[:240] or "No additional error details."
-                st.error(f"NBA schedule could not be loaded ({type(exc).__name__}): {detail}")
-        schedule_events = []
-    else:
-        st.caption(f"Schedule loaded for {day.isoformat()}.")
-        if st.button("Refresh NBA schedule", key="edge_refresh_schedule", use_container_width=True):
-            clear_provider_cache()
-            st.session_state[schedule_key] = None
+        if st.button("Load NBA schedule", key="edge_load_schedule", width="stretch"):
+            st.session_state[schedule_key] = True
             st.rerun()
-        if not schedule_events:
-            st.info("No NBA games were returned for this date.")
+    else:
+        if st.button("Refresh NBA schedule", key="edge_refresh_schedule", width="stretch"):
+            clear_provider_cache()
+        try:
+            with st.spinner("Loading NBA schedule..."):
+                schedule_rows = games_for_date(day.isoformat())
+            schedule_events = [x for x in (normalize_nba_game(row) for row in schedule_rows) if x]
+            if not schedule_events:
+                st.info("The Odds API lists no NBA games for this date. It only lists upcoming and live games.")
+        except ProviderError as exc:
+            st.error(f"NBA schedule unavailable. {exc}")
 
     # Optional sportsbook odds are intentionally not fetched automatically.
-    edge_ui.render(schedule_events or [], day, page)
+    if schedule_events is not None or st.session_state[schedule_key] is None:
+        edge_ui.render(schedule_events or [], day, page)
 

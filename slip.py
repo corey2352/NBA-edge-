@@ -4,7 +4,7 @@ import unicodedata
 import requests
 import streamlit as st
 from core import STATS, check_leg
-from data_edge import _all_player_logs, _normalize_log, _season_label, _date_sort_key, ProviderError
+from data_edge import roster, teams, logs, ProviderError
 
 PROMPT = """Read this betting slip. Return only a JSON array, one object per NBA player leg:
 {\"player\": full name, \"stat\": one of PTS REB AST PRA PR PA RA, \"line\": number, \"side\": \"over\" or \"under\"}
@@ -29,18 +29,12 @@ def plain(name):
     return " ".join(text.lower().replace(".", "").split())
 
 
-@st.cache_data(ttl=21600)
+@st.cache_data(ttl=3600)
 def game_logs(name, season):
-    """Find a player's NBA.com game logs by exact normalized name."""
-    wanted = plain(name)
-    raw = _all_player_logs(_season_label(season))
-    ids = {int(row.get("PLAYER_ID") or 0) for row in raw if plain(row.get("PLAYER_NAME") or "") == wanted}
-    if len(ids) != 1:
-        return None
-    pid = next(iter(ids))
-    rows = [_normalize_log(row) for row in raw if int(row.get("PLAYER_ID") or 0) == pid]
-    rows.sort(key=lambda g: _date_sort_key(g["game"]["date"]), reverse=True)
-    return rows
+    """Find a player on ESPN rosters by exact normalized name, then load his games."""
+    everyone = roster(tuple(t["id"] for t in teams()), season)
+    ids = [p["id"] for p in everyone if plain(f"{p['first_name']} {p['last_name']}") == plain(name)]
+    return logs((ids[0],), season)[ids[0]] if len(ids) == 1 else None
 
 
 def render(today):
@@ -69,7 +63,7 @@ def render(today):
             logs = game_logs(leg["player"], season)
             results.append((leg, stat, side, check_leg(logs or [], stat, float(leg["line"]), side)))
     except (requests.RequestException, ProviderError, ValueError, TypeError, IndexError, KeyError):
-        st.error("Couldn't finish the check. NBA.com data may be temporarily unavailable, or the player name may not match.")
+        st.error("Couldn't finish the check. ESPN data may be temporarily unavailable, or the player name may not match.")
         return
     for leg, stat, side, (projection, chance, color, n) in sorted(results, key=lambda r: -(r[3][1] or 0)):
         with st.container(border=True):
@@ -78,4 +72,4 @@ def render(today):
             else:
                 st.markdown(f"## :{color}[{chance}%]")
                 st.write(f"Projected {projection} {stat}, from {n} games this season")
-    st.caption("Uses historical NBA.com box scores only. These estimates are not calibrated and do not account for all injuries or matchup effects.")
+    st.caption("Uses historical ESPN box scores only. These estimates are not calibrated and do not account for all injuries or matchup effects.")
