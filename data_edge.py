@@ -403,10 +403,19 @@ def logs(ids: tuple[int, ...], season: int | str) -> dict:
 def games_for_date(game_date: str, odds_api_key: str = "") -> list[dict]:
     """Load ESPN schedule first; independently enrich/fallback with The Odds API.
 
+    The UI intentionally calls this with only the date for compatibility with
+    older deployed imports. Resolve the optional key here instead of requiring
+    callers to pass a second positional argument.
+
     NBA.com is the final optional fallback only. All provider failures are kept
     in diagnostics so the UI no longer masks an ESPN failure as an NBA.com-only
     message.
     """
+    if not odds_api_key:
+        try:
+            odds_api_key = str(st.secrets.get("ODDS_API_KEY", "") or os.getenv("ODDS_API_KEY", "")).strip()
+        except Exception:
+            odds_api_key = str(os.getenv("ODDS_API_KEY", "")).strip()
     failures = []
     try:
         games = _espn_games(game_date)

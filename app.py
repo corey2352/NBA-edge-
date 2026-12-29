@@ -136,7 +136,7 @@ else:
                         odds_key = str(st.secrets.get("ODDS_API_KEY", "") or os.getenv("ODDS_API_KEY", "")).strip()
                     except Exception:
                         odds_key = str(os.getenv("ODDS_API_KEY", "")).strip()
-                    schedule_rows = games_for_date(day.isoformat(), odds_key)
+                    schedule_rows = games_for_date(day.isoformat())
                     schedule_events = [
                         x for x in (normalize_nba_game(row) for row in schedule_rows) if x
                     ]

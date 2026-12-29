@@ -340,7 +340,7 @@ def _settings():
                 odds_key = str(st.secrets.get("ODDS_API_KEY", "") or "").strip()
             except Exception:
                 odds_key = ""
-            rows = __import__('data_edge').games_for_date(date.today().isoformat(), odds_key)
+            rows = __import__('data_edge').games_for_date(date.today().isoformat())
             st.success(f'Schedule provider returned {len(rows)} game(s).')
         except ProviderError as exc:
             st.error(f'Schedule unavailable ({exc.category}): {exc}')
