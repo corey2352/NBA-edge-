@@ -10,109 +10,72 @@ except ModuleNotFoundError:
             fn.clear = lambda: None
             return fn
         return decorate
-    sys.modules["streamlit"] = types.SimpleNamespace(cache_data=_cache_data, session_state={})
+    sys.modules["streamlit"] = types.SimpleNamespace(cache_data=_cache_data)
 
 import data_edge
 
 
-class FakeResponse:
-    def __init__(self, status=200, payload=None):
-        self.status_code = status
-        self.ok = 200 <= status < 300
-        self._payload = payload or {"data": [], "meta": {}}
-        self.headers = {}
-
-    def json(self):
-        return self._payload
+def test_team_directory_has_30_unique_teams():
+    rows = data_edge.teams()
+    assert len(rows) == 30
+    assert len({x['id'] for x in rows}) == 30
+    assert data_edge.TEAM_BY_NAME['Charlotte Hornets'] == 1610612766
 
 
-def test_bdl_get_success_uses_authorization_header(monkeypatch):
+def test_nba_result_set_rows_are_mapped():
+    payload = {'resultSets':[{'name':'CommonTeamRoster','headers':['PLAYER','PLAYER_ID','POSITION'],
+                              'rowSet':[['Test Player',123,'Guard']]}]}
+    assert data_edge._result_rows(payload, 'CommonTeamRoster') == [
+        {'PLAYER':'Test Player','PLAYER_ID':123,'POSITION':'Guard'}]
+
+
+def test_nba_result_set_invalid_schema():
+    with pytest.raises(data_edge.ProviderError) as err:
+        data_edge._result_rows({'foo':'bar'})
+    assert err.value.category == 'invalid_schema'
+
+
+def test_nba_api_request_headers_and_no_api_key(monkeypatch):
     seen = {}
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "abc123")
+    class Response:
+        status_code=200
+        ok=True
+        def json(self): return {'resultSets':[{'name':'X','headers':['A'],'rowSet':[[1]]}]}
     def fake_get(url, **kwargs):
-        seen.update(kwargs)
-        return FakeResponse(payload={"data": [{"id": 1}]})
-    monkeypatch.setattr(data_edge._SESSION, "get", fake_get)
-    assert data_edge.get("teams")["data"][0]["id"] == 1
-    assert seen["headers"]["Authorization"] == "abc123"
-    assert seen["timeout"] == (5, 25)
+        seen.update({'url':url, **kwargs})
+        return Response()
+    monkeypatch.setattr(data_edge._SESSION, 'get', fake_get)
+    payload = data_edge.get('scoreboardv3', GameDate='2026-12-29', LeagueID='00')
+    assert payload['resultSets'][0]['rowSet'][0][0] == 1
+    assert seen['url'] == 'https://stats.nba.com/stats/scoreboardv3'
+    assert seen['headers']['Referer'] == 'https://www.nba.com/'
+    assert 'Authorization' not in seen['headers']
 
 
-def test_bdl_401_is_classified_without_leaking_key(monkeypatch):
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "do-not-leak")
-    monkeypatch.setattr(data_edge._SESSION, "get", lambda *a, **k: FakeResponse(status=401))
+@pytest.mark.parametrize('status,category', [(401,'blocked'),(403,'blocked'),(404,'not_found'),(429,'rate_limited'),(503,'provider_outage')])
+def test_nba_http_status_categories(monkeypatch, status, category):
+    class Response:
+        status_code=status
+        ok=False
+        def json(self): return {}
+    monkeypatch.setattr(data_edge._SESSION, 'get', lambda *a, **k: Response())
     with pytest.raises(data_edge.ProviderError) as err:
-        data_edge.get("players/active")
-    assert err.value.status_code == 401
-    assert err.value.category == "unauthorized_or_tier"
-    assert "do-not-leak" not in str(err.value)
-
-
-def test_pagination_follows_cursor_and_deduplicates(monkeypatch):
-    payloads = [
-        {"data": [{"id": 1}, {"id": 2}], "meta": {"next_cursor": 2}},
-        {"data": [{"id": 2}, {"id": 3}], "meta": {}},
-    ]
-    calls = []
-    def fake_get(path, **params):
-        calls.append(params)
-        return payloads.pop(0)
-    monkeypatch.setattr(data_edge, "get", fake_get)
-    rows = data_edge.pages("players")
-    assert [r["id"] for r in rows] == [1, 2, 3]
-    assert calls[1]["cursor"] == 2
-
-
-def test_roster_falls_back_to_free_players_directory(monkeypatch):
-    calls = []
-    def fake_pages(path, **params):
-        calls.append(path)
-        if path == "players/active":
-            raise data_edge.ProviderError("unauthorized_or_tier", "401", 401)
-        return [
-            {"id": 11, "team": {"id": 1}},
-            {"id": 12, "team": {"id": 2}},
-            {"id": 13, "team": {"id": 3}},
-        ]
-    monkeypatch.setattr(data_edge, "pages", fake_pages)
-    data_edge.roster.clear()
-    rows = data_edge.roster((1, 2))
-    assert calls == ["players/active", "players"]
-    assert {p["id"] for p in rows} == {11, 12}
-
-@pytest.mark.parametrize(
-    "status,category",
-    [(403, "forbidden"), (404, "not_found"), (429, "rate_limited"), (503, "provider_outage")],
-)
-def test_bdl_http_status_categories(monkeypatch, status, category):
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "safe-test-key")
-    monkeypatch.setattr(data_edge._SESSION, "get", lambda *a, **k: FakeResponse(status=status))
-    with pytest.raises(data_edge.ProviderError) as err:
-        data_edge.get("players")
+        data_edge.get('scoreboardv3')
     assert err.value.category == category
 
 
-def test_bdl_invalid_response_schema(monkeypatch):
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "safe-test-key")
-    monkeypatch.setattr(data_edge._SESSION, "get", lambda *a, **k: FakeResponse(payload={"unexpected": True}))
-    with pytest.raises(data_edge.ProviderError) as err:
-        data_edge.get("players")
-    assert err.value.category == "invalid_schema"
+def test_normalize_nba_player_game_log():
+    row = {'PLAYER_ID':7,'PLAYER_NAME':'Test Player','TEAM_ID':1610612738,'TEAM_ABBREVIATION':'BOS',
+           'TEAM_NAME':'Boston Celtics','GAME_ID':'0022600001','GAME_DATE':'2026-12-28','MATCHUP':'BOS vs. NYK',
+           'MIN':'34:30','PTS':22,'REB':6,'AST':5,'FGA':17,'FGM':8,'FG3A':7,'FG3M':3,'FTA':4,'FTM':3}
+    out = data_edge._normalize_log(row)
+    assert out['player']['id'] == 7
+    assert out['team']['full_name'] == 'Boston Celtics'
+    assert out['min'] == '34:30'
+    assert out['pts'] == 22 and out['reb'] == 6 and out['ast'] == 5
+    assert out['game']['home_team_id'] == 1610612738
 
 
-def test_bdl_empty_data_is_valid(monkeypatch):
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "safe-test-key")
-    monkeypatch.setattr(data_edge._SESSION, "get", lambda *a, **k: FakeResponse(payload={"data": [], "meta": {}}))
-    assert data_edge.get("players")["data"] == []
-
-
-def test_bdl_timeout_is_safe(monkeypatch):
-    import requests
-    monkeypatch.setattr(data_edge, "_api_key", lambda: "safe-test-key")
-    def timeout(*args, **kwargs):
-        raise requests.Timeout("private transport detail")
-    monkeypatch.setattr(data_edge._SESSION, "get", timeout)
-    with pytest.raises(data_edge.ProviderError) as err:
-        data_edge.get("stats")
-    assert err.value.category == "timeout"
-    assert "private transport detail" not in str(err.value)
+def test_season_label_conversion():
+    assert data_edge._season_label(2026) == '2026-27'
+    assert data_edge._season_label('2025-26') == '2025-26'

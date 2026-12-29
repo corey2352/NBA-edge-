@@ -3,8 +3,8 @@ import requests
 import streamlit as st
 
 from core import STATS, check_leg, hit_rate, minutes, parse_games, parse_props, project
-from slip import api, game_logs, plain
-from data_edge import ProviderError
+from slip import game_logs, plain
+from data_edge import teams, ProviderError
 
 MARKETS = {"PTS": "player_points", "REB": "player_rebounds", "AST": "player_assists",
            "PRA": "player_points_rebounds_assists", "PR": "player_points_rebounds",
@@ -49,18 +49,10 @@ def render(events, today):
 
 @st.cache_data(ttl=86400)
 def team_names():
-    return {t["id"]: t["full_name"] for t in api("teams")}
-
-
-@st.cache_data(ttl=900)
-def injuries(team_id):
-    return api("player_injuries", **{"team_ids[]": team_id, "per_page": 100})
+    return {t["id"]: t["full_name"] for t in teams()}
 
 
 def detail(player, posted, stat, game, today):
-    if "BDL_API_KEY" not in st.secrets:
-        st.warning("Add BDL_API_KEY in Secrets to see player stats.")
-        return
     season = today.year if today.month >= 10 else today.year - 1
     try:
         current = game_logs(player, season)
@@ -115,12 +107,6 @@ def detail(player, posted, stat, game, today):
     rule = alt.Chart(alt.Data(values=[{"line": line}])).mark_rule(strokeDash=[6, 4]).encode(y="line:Q")
     st.altair_chart(bars + rule, width="stretch")
 
-    try:
-        out = injuries(team_id)
-        with st.expander(f"Team injury report ({len(out)})"):
-            for i in out:
-                st.write(f"{i['player']['first_name']} {i['player']['last_name']}: {i['status']}")
-    except requests.RequestException:
-        st.caption("Injury report unavailable.")
+    st.caption("NBA.com injury report is available from the official injury report page; structured automatic injury ingestion is not yet connected.")
     st.caption("The projection uses minutes and per-minute production. It does not yet adjust "
                "for injuries, opponent or blowouts.")

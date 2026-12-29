@@ -1,85 +1,64 @@
-# NBA Edge AI — mobile-first Streamlit rebuild
+# NBA Edge — Streamlit application
 
-## Run / deploy
+NBA Edge is a mobile-first Streamlit NBA analytics application. The project now uses NBA.com stats endpoints for its basketball schedule, team rosters and player game logs. Ball Don't Lie has been removed from the live application data path.
+
+## Deployment
+
+- Streamlit Cloud main file: `app.py`
+- Python dependencies: `requirements.txt`
+- Required secret only when the password gate is enabled: `APP_PASSWORD`
+- Optional `ODDS_API_KEY`: sportsbook spreads, totals and prop markets. The game schedule still loads without it.
+- Optional `ANTHROPIC_API_KEY`: screenshot-based slip OCR.
+- `BDL_API_KEY` is no longer read or required. You can remove it from Streamlit Cloud Secrets.
+
+## NBA.com data integration
+
+`data_edge.py` is the centralized NBA.com adapter. It uses:
+
+- `https://stats.nba.com/stats/scoreboardv3` — schedule for a requested date.
+- `https://stats.nba.com/stats/commonteamroster` — current-season team roster.
+- `https://stats.nba.com/stats/playergamelogs` — league player game-log dataset, filtered locally to the selected roster players.
+- A static directory of NBA team IDs/names, avoiding an unnecessary provider request for team identity.
+
+The adapter sends browser-style NBA stats headers, applies bounded retries and timeouts, validates the `resultSets` schema, caches results, and returns safe diagnostic categories. It never sends an API key or Authorization header to NBA.com.
+
+**Important limitation:** NBA stats endpoints are public-facing NBA.com endpoints but are not a guaranteed, supported third-party public API contract. NBA.com can change schemas, throttle requests, or block cloud-host IP ranges. This environment could not make outbound requests to `stats.nba.com` (DNS/network unavailable), so live access from your Streamlit Cloud deployment has not been verified. Use Settings → TEST NBA.COM DATA ACCESS after deployment. If Streamlit Cloud receives HTTP 403/429 or a block page, the next step is a documented alternative source or a permitted NBA data feed—not another Ball Don't Lie key.
+
+## Injury data
+
+NBA publishes its official injury report at [NBA.com Injury Report](https://www.nba.com/players/injury-report). Reports are published as PDFs and updated during the day. This project currently links to the official report and retains manual availability overrides, but it does **not** yet parse the PDF into structured automatic player injury records. Do not treat manual overrides as official live injury data.
+
+## Current implemented behavior
+
+- Schedule retrieval is separate from odds retrieval. Scheduled games can be shown even if no sportsbook markets are returned.
+- The Odds API remains optional and supplies spreads/totals/props only where available.
+- Both selected teams' NBA.com rosters are loaded from `CommonTeamRoster`.
+- Player game logs are requested in one cached league-level call and filtered to roster player IDs.
+- Players without logs remain visible but receive no fabricated projection.
+- Existing projection engine, seven derived markets, manual injury controls, slip checker, and bottom navigation are retained.
+- NBA-wide defense-versus-position averages are intentionally withheld. The prior selected-team sample was not a genuine league average and must not be represented as one.
+
+## Known limitations / next development tasks
+
+1. Verify NBA.com ScoreboardV3, CommonTeamRoster and PlayerGameLogs live from Streamlit Cloud.
+2. Add robust fallbacks for NBA.com cloud-host blocking, while keeping provider labels visible.
+3. Parse the official NBA injury-report PDFs and map player names to NBA IDs; track report timestamp and status source.
+4. Add confirmed starting lineups and distinguish confirmed/projected roles.
+5. Implement full-team minute allocation with position/role constraints and realistic injury/return redistribution.
+6. Implement true league-wide defense-versus-position data and actual league baselines. Current DvP is unavailable, not inferred.
+7. Complete cold/hot shooting, blowout, overtime and combined scenario models with independently explainable assumptions.
+8. Add distribution calibration, probability validation and custom-line workflows. Current probability estimates are not calibrated.
+9. Add persistent pregame snapshots and chronological backtesting. No accuracy or profitability claim is supported yet.
+10. Run actual Streamlit browser and iPhone viewport checks at 375, 390 and 430 CSS pixels. These were not possible in this environment.
+11. Audit the mobile bottom navigation in deployed Safari; Streamlit's own toolbar/browser UI can differ by app version and device.
+
+## Tests
+
+Run:
 
 ```bash
-pip install -r requirements.txt
-streamlit run app.py
+pytest -q
+python -m py_compile app.py core.py data_edge.py edge_ui.py engine.py props.py slip.py
 ```
 
-The Streamlit Cloud main file remains `app.py`. Python 3.11 or 3.12 is recommended for deployment compatibility; the code was syntax-checked under Python 3.13 in the build environment.
-
-## Required Streamlit Secrets
-
-Copy the names from `.streamlit_secrets.toml.example` into **Streamlit Cloud → App → Settings → Secrets**. Do not commit actual credentials.
-
-- `APP_PASSWORD`: password gate for the app.
-- `ODDS_API_KEY`: The Odds API schedule, spreads and totals.
-- `BDL_API_KEY`: Ball Don't Lie team/player/statistics data.
-- `ANTHROPIC_API_KEY`: optional slip screenshot reading only.
-
-## BDL roster HTTP 401 — verified documentation findings
-
-The project requested `GET https://api.balldontlie.io/v1/players/active`, which is a real, documented endpoint; it has not been removed. The current official NBA tier table states:
-
-- `/teams` and `/players`: Free, ALL-STAR and GOAT.
-- `/players/active`, `/player_injuries`, and `/stats` (game player stats): ALL-STAR and GOAT, not Free.
-
-The API documents the header as `Authorization: YOUR_API_KEY`; this project uses that exact format and reads `BDL_API_KEY` from Streamlit Secrets. The 401 response can mean an invalid key or an endpoint not included in the account tier.
-
-**Implemented fallback:** if `/players/active` returns 401, the app tries the documented `/players` endpoint with `team_ids[]` and cursor pagination. This can restore team-assigned player records on a Free key. Historical `/stats` remains tier restricted; if it returns 401, the app keeps the roster visible and marks projections unavailable instead of showing false zero projections.
-
-In Settings, **TEST BALL DONT LIE ACCESS** checks `/teams`, `/players/active`, `/players`, and `/stats` from the deployed app. A successful `/teams` request plus failed `/players/active` and successful `/players` strongly indicates an active-endpoint tier restriction rather than a completely invalid key. This does not reveal the user's subscription billing details.
-
-Official documentation: https://docs.balldontlie.io/
-
-## Implemented in this update
-
-- Centralized Ball Don't Lie API client in `data_edge.py`.
-- Correct Authorization header, trimmed secret, request timeout, transient retries, safe status categories, JSON validation, cursor pagination, duplicate-ID protection, pagination safety limit, and no credential exposure in errors.
-- `/players/active` → `/players` fallback on HTTP 401.
-- Player roster loading separated from historical stats loading, so roster rows remain visible if `/stats` is blocked.
-- Full roster returned by the provider remains visible even if an individual player has no logs or no sportsbook line; unavailable projections display as `—` rather than zero.
-- Slip-checker Ball Don't Lie requests now use the shared client and pagination.
-- Explicit stable widget keys across app navigation, game picker, filters, player detail, scenarios, slip checker and legacy props page.
-- Separate app navigation key from selected-game state; changing games clears the open player detail state.
-- Fixed bottom navigation container with safe-area spacing and compact mobile controls.
-- Baseline now blends season, last 10, last 5 and last 3 per-minute production using default weights 45/25/20/10. These are assumptions, not optimized weights.
-- Cold/hot scoring shocks use each player's observed scoring-efficiency variability where at least five games support an estimate; no artificial adjustment is applied when the sample cannot estimate variability.
-- Added custom-line probability estimate using historical game-level market variance. Combined markets are formed from each game's actual combined result, preserving observed covariance. Probabilities are explicitly uncalibrated.
-- Added a BDL access diagnostic in Settings.
-
-## Actual limitations — do not interpret as completed
-
-- **Rosters:** `/players` fallback is a team-assigned player directory, not a guaranteed official inactive/deep-bench roster snapshot. Two-way and historical roster status can be incomplete.
-- **Statistics:** `/stats` requires ALL-STAR or GOAT according to the current official tier table. A Free key may show player records but not historical projections.
-- **Injuries:** the current main UI still uses manual overrides. Automatic official injury reports are not integrated into the primary page.
-- **Injury redistribution:** still a conservative 35% opportunity proxy distributed by baseline minutes. It is not teammate on/off analysis and does not jointly model usage, touches, attempts, assists, rebound chances or efficiency.
-- **Returning players:** a `returning` status currently means available; no validated full-team return redistribution or minutes restriction model exists.
-- **Minutes:** 240-minute team allocation is proportional to available historical minutes with per-player caps. It does not build a position-constrained 5-player rotation, coach-specific substitutions, overtime allocation or a full rotation for players without logs.
-- **Defense vs position:** the comparison sample is drawn from the selected teams' recent opponent box scores. It is not an NBA-wide league average. Do not call it a true league rank.
-- **Position:** Ball Don't Lie broad positions such as G/F may not map reliably to PG/SG/SF/PF. Those are left unclassified for DvP rather than guessed.
-- **Game Favors:** currently summarizes modeled changes versus individual historical baselines, not a fully evidence-weighted game-wide starter/bench environment model.
-- **Scenarios:** cold/hot are variability-based scoring-efficiency shocks; blowout is a role-based heuristic. Injury scenario aliases are not independent on/off models. Overtime and player-specific competitive-game distributions are not implemented.
-- **Probabilities:** normal approximation from historical variance; no calibration, reliability study or profit claim. No sportsbook prop lines are automatically loaded in the primary player page.
-- **Backtesting / persistence:** no durable prediction database, pregame snapshots, final-stat reconciliation or walk-forward model validation.
-- **UI verification:** no Streamlit runtime, browser or mobile viewport renderer was available in the build environment. The responsive CSS was statically inspected, not visually verified at 375/390/430px.
-
-## Tests run in this package build
-
-Run `python -m pytest -q`.
-
-The current suite covers parsing, core projection arithmetic, minute budget allocation, all seven market identities, scenario consistency, cold/hot sample behavior, probability bounds, BDL auth header, status classification, pagination, roster fallback and safe timeout errors. It does not prove live API access, Streamlit rendering, prediction accuracy or profitability.
-
-## Updating from an iPhone
-
-1. Download the updated ZIP from this chat and extract it in the iPhone Files app.
-2. Open your GitHub repository in Safari or the GitHub app.
-3. Replace the existing project files with the extracted files (keep your repository's existing Streamlit main path as `app.py`).
-4. Do not upload `.streamlit/secrets.toml`, real API keys, `__pycache__` or `.pytest_cache`.
-5. Commit the changes to the branch connected to Streamlit Cloud.
-6. Open Streamlit Cloud, select the app and use **Reboot** if it does not redeploy automatically.
-7. Confirm `APP_PASSWORD`, `ODDS_API_KEY`, and `BDL_API_KEY` exist under app Secrets. Optional slip OCR requires `ANTHROPIC_API_KEY`.
-8. In the app, open More → Settings → **TEST BALL DONT LIE ACCESS** and review each endpoint result.
-
-If Streamlit Cloud uses a different repository path, preserve that existing path; do not change the main file unless the repository structure has changed.
+The automated tests use mocked NBA.com responses. Passing tests prove parsing and internal behavior only; they do not prove NBA.com will allow requests from your deployed host.

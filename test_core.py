@@ -49,3 +49,27 @@ def test_minutes_preserves_seconds():
     from core import minutes
     assert abs(minutes({'min':'34:30'})-34.5)<1e-9
     assert minutes({'min':'DNP'}) == 0
+
+
+
+def test_normalize_nba_scoreboard_game_without_odds():
+    from core import normalize_nba_game, parse_games
+    from datetime import date
+    row = {
+        "gameId": "0022600001", "gameTimeUTC": "2026-12-30T01:00:00.000Z",
+        "gameStatusText": "7:00 pm ET",
+        "homeTeam": {"teamCity": "Charlotte", "teamName": "Hornets"},
+        "awayTeam": {"teamCity": "Orlando", "teamName": "Magic"},
+    }
+    event = normalize_nba_game(row)
+    assert event["home_team"] == "Charlotte Hornets"
+    assert event["away_team"] == "Orlando Magic"
+    assert event["bookmakers"] == []
+    assert event["schedule_source"] == "NBA.com ScoreboardV3"
+    assert len(parse_games([event], date(2026, 12, 29))) == 1
+    assert parse_games([event], date(2026, 12, 30)) == []
+
+
+def test_normalize_nba_scoreboard_requires_both_teams():
+    from core import normalize_nba_game
+    assert normalize_nba_game({"gameId": "1", "homeTeam": {"teamName": "Home"}}) is None

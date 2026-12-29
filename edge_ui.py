@@ -2,7 +2,7 @@
 from datetime import datetime
 import streamlit as st
 from core import STATS, parse_games
-from data_edge import teams, roster, logs, defensive_logs, ProviderError, get
+from data_edge import teams, roster, logs, defensive_logs, ProviderError, get, TEAM_BY_NAME, clear_provider_cache
 from engine import project_team, game_favors_detail, defensive_profile, position, market_probability
 
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
@@ -68,12 +68,37 @@ def render(events, today, page):
         st.markdown('**Metrics planned:** MAE, bias, sample size, baseline vs full model, scenario performance and data coverage.')
         return
     if not events:
-        st.info('No games with odds are available for this date. Roster and historical pages need a selected game.')
+        st.warning('No NBA schedule records were returned for this date. This is a data-source result, not an empty projection board.')
+        st.caption('Check the selected date and NBA.com data connection in Settings. The schedule is independent of sportsbook odds.')
         return
     labels = {f"{e['away_team']} at {e['home_team']}": e for e in events}
     label_list = list(labels)
     default = st.session_state.get('edge_game')
-    selected = st.selectbox('SELECT GAME', label_list, index=label_list.index(default) if default in labels else 0, key='edge_game_picker')
+    if page == 'Today':
+        st.subheader("TODAY'S GAMES")
+        st.caption(f"{len(events)} scheduled matchup(s) found. Sportsbook lines are shown only when the odds provider supplies them.")
+        for label, scheduled_event in labels.items():
+            parsed = parse_games([scheduled_event], today)
+            info = parsed[0] if parsed else {}
+            start = info.get('start')
+            time_label = start.strftime('%I:%M %p CT') if start else 'Time unavailable'
+            line_label = (f"Spread {_fmt(info.get('spread'))} · Total {_fmt(info.get('total'))}"
+                          if info.get('spread') is not None or info.get('total') is not None
+                          else 'Sportsbook lines unavailable')
+            selection_tag = 'SELECTED' if label == default else 'NBA'
+            _card(f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div><b>{_safe(scheduled_event["away_team"])} @ {_safe(scheduled_event["home_team"])}</b><div class="edge-kicker">{time_label} · {_safe(line_label)}</div></div><span class="edge-pill">{selection_tag}</span></div>')
+            if st.button(f"OPEN · {scheduled_event['away_team']} at {scheduled_event['home_team']}", key=f"edge_schedule_open_{scheduled_event.get('id', label)}", use_container_width=True):
+                st.session_state.edge_game = label
+                st.session_state.edge_game_picker = label
+                st.session_state.edge_detail_id = None
+                st.rerun()
+    if default not in labels:
+        # Clear stale game/player context when the selected date no longer contains that matchup.
+        st.session_state.edge_game = label_list[0]
+        st.session_state.edge_game_picker = label_list[0]
+        st.session_state.edge_detail_id = None
+        default = label_list[0]
+    selected = st.selectbox('SELECT GAME', label_list, index=label_list.index(default), key='edge_game_picker')
     previous_game = st.session_state.get('edge_last_game')
     if previous_game is not None and previous_game != selected:
         st.session_state.edge_detail_id = None
@@ -83,31 +108,31 @@ def render(events, today, page):
     event = labels[selected]
     game_list = parse_games([event], today)
     game = game_list[0] if game_list else {}
+    season = today.year if today.month >= 10 else today.year - 1
     try:
         allteams = teams()
         mapping = {t['full_name']: t['id'] for t in allteams}
         missing = [name for name in (event['away_team'], event['home_team']) if name not in mapping]
         if missing:
-            raise ProviderError("team_mapping", "Ball Don't Lie team directory did not match: " + ", ".join(missing))
+            raise ProviderError("team_mapping", "NBA.com team directory did not match: " + ", ".join(missing))
         tids = [mapping[event['away_team']], mapping[event['home_team']]]
-        players = roster(tuple(tids))
+        players = roster(tuple(tids), season)
         if not players:
             _game_header(event, game)
-            st.warning('The roster provider returned no players for either team. Check provider access and team filters.')
+            st.warning('NBA.com returned no roster players for either team. Check NBA.com endpoint availability and selected season.')
             return
     except ProviderError as exc:
         _game_header(event, game)
         st.error(f'Player roster unavailable: {exc}')
-        if exc.category == 'unauthorized_or_tier':
-            st.info("The active-player endpoint requires an ALL-STAR or GOAT NBA subscription. The app now attempts the documented /players fallback, which is available on Free. If that fallback also returns 401, verify the key and account tier in Ball Don't Lie.")
+        if exc.category == 'blocked':
+            st.info("NBA.com may be blocking requests from this Streamlit Cloud host. No Ball Don't Lie API key or subscription is used by this data source.")
         return
     except Exception as exc:
         _game_header(event, game)
         st.error(f'Player roster could not be loaded ({type(exc).__name__}). Check the provider connection and team mapping.')
         return
 
-    season = today.year if today.month >= 10 else today.year - 1
-    # Keep roster visibility even if the account tier cannot access historical stats.
+    # Keep roster visibility even if NBA.com historical stats are blocked.
     try:
         hist = logs(tuple(p['id'] for p in players), season)
         stats_status = 'Historical player logs loaded.'
@@ -120,7 +145,7 @@ def render(events, today, page):
         opp_logs, league_logs = {}, {}
         defense_status = f'Defensive position sample unavailable: {exc}'
     else:
-        defense_status = 'Defensive sample loaded from selected-game opponents only; not a true NBA-wide league baseline.'
+        defense_status = 'NBA-wide defense-versus-position dataset is not connected yet; matchup grades are withheld rather than fabricated.'
     statuses = {p['id']: st.session_state.get(f'edge_status_{p["id"]}', 'active') for p in players}
     restrictions = {p['id']: st.session_state.get(f'edge_cap_{p["id"]}', 48) for p in players}
     team_rows = {}
@@ -133,8 +158,8 @@ def render(events, today, page):
         team_rows[tid] = project_team(team_players, hist, statuses, restrictions, defense, spread, game.get('total'))
     all_rows = [r for tid in tids for r in team_rows[tid]]
     _game_header(event, game)
-    st.caption(f"Roster records: {len(players)} · {stats_status}")
-    if defense_status.startswith('Defensive position sample unavailable'):
+    st.caption(f"Schedule: {event.get('schedule_source', 'The Odds API')} · {event.get('schedule_status', 'status unavailable')} · Roster records: {len(players)} · {stats_status}")
+    if defense_status.startswith(('Defensive position sample unavailable', 'NBA-wide')):
         st.caption(defense_status)
     if page == 'Today': _today(event, game, team_rows, tids)
     elif page == 'Players': _players(all_rows, event)
@@ -147,7 +172,8 @@ def _game_header(event, game):
     _card(f'''<div class="edge-kicker">GAME CENTER · {game.get('start').strftime('%a, %b %d · %I:%M %p CT') if game.get('start') else 'SCHEDULED'}</div>
     <div style="display:flex;justify-content:space-between;gap:8px;margin:7px 0"><span class="edge-team">{_safe(event['away_team'])}</span><span class="edge-kicker">AT</span><span class="edge-team">{_safe(event['home_team'])}</span></div>
     <div class="edge-rule"></div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">
-    <div class="edge-stat"><small>HOME SPREAD</small><b>{_fmt(game.get('spread'))}</b></div><div class="edge-stat"><small>GAME TOTAL</small><b>{_fmt(game.get('total'))}</b></div><div class="edge-stat"><small>AWAY / HOME</small><b>{_fmt(game.get('away_implied'))} / {_fmt(game.get('home_implied'))}</b></div></div>''')
+    <div class="edge-stat"><small>HOME SPREAD</small><b>{_fmt(game.get('spread'))}</b></div><div class="edge-stat"><small>GAME TOTAL</small><b>{_fmt(game.get('total'))}</b></div><div class="edge-stat"><small>AWAY / HOME</small><b>{_fmt(game.get('away_implied'))} / {_fmt(game.get('home_implied'))}</b></div></div>
+    <div class="edge-kicker" style="margin-top:8px">{_safe(event.get('schedule_source','Schedule source unavailable'))} · SPORTSBOOK LINES {'AVAILABLE' if game.get('total') is not None or game.get('spread') is not None else 'NOT AVAILABLE'}</div>''')
 
 
 def _today(event, game, team_rows, tids):
@@ -299,39 +325,30 @@ def _team_table(team_rows):
 
 def _settings():
     st.subheader('SETTINGS & DATA COVERAGE')
-    for key, label in [("ODDS_API_KEY", "The Odds API"), ("BDL_API_KEY", "Ball Don't Lie NBA"), ("ANTHROPIC_API_KEY", "Slip image reading")]:
+    for key, label in [("ODDS_API_KEY", "The Odds API markets (optional)"), ("ANTHROPIC_API_KEY", "Slip image reading (optional)")]:
         try:
             configured = bool(str(st.secrets.get(key, '')).strip())
         except Exception:
             configured = False
         st.write(f"**{label}:** {'Configured' if configured else 'Not configured'}")
-    st.markdown("#### Ball Don't Lie endpoint access")
-    st.caption('Current official NBA API tier table: Teams and Players are available on Free; Active Players, Player Injuries and Game Player Stats require ALL-STAR or GOAT. The app falls back from /players/active to /players for roster records when the active feed returns HTTP 401.')
-    if st.button('TEST BALL DONT LIE ACCESS', key='edge_test_bdl_access', use_container_width=True):
+    st.markdown("#### NBA.com data connection")
+    st.caption("NBA Edge now uses NBA.com stats endpoints for schedules, rosters and player game logs. No Ball Don't Lie credential is required. NBA.com stats endpoints are public but not a guaranteed public API; Streamlit Cloud may receive rate limits or access blocks.")
+    if st.button('TEST NBA.COM DATA ACCESS', key='edge_test_nba_access', use_container_width=True):
         try:
-            get('teams', per_page=1)
-            st.success('Teams endpoint: authenticated. This confirms the key works for a Free-tier endpoint.')
+            from datetime import date
+            rows = __import__('data_edge').games_for_date(date.today().isoformat())
+            st.success(f'NBA.com ScoreboardV3 responded. Games returned: {len(rows)}.')
         except ProviderError as exc:
-            st.error(f'Teams endpoint failed: {exc}')
+            st.error(f'NBA.com connection failed ({exc.category}): {exc}')
         try:
-            get('players/active', per_page=1)
-            st.success('Active players endpoint: accessible (ALL-STAR/GOAT entitlement appears active).')
-        except ProviderError as exc:
-            if exc.status_code == 401:
-                try:
-                    get('players', per_page=1)
-                    st.warning('Active players endpoint returned 401, but /players works. This indicates an active-feed tier restriction rather than a completely invalid key.')
-                except ProviderError as fallback_exc:
-                    st.error(f'Active players and /players both failed: {fallback_exc}')
-            else:
-                st.error(f'Active players endpoint test failed: {exc}')
-        try:
-            get('stats', per_page=1)
-            st.success('Game player stats endpoint: accessible.')
-        except ProviderError as exc:
-            st.warning(f'Game player stats endpoint unavailable: {exc}')
-    st.info('No API key values are displayed. A successful test is a live endpoint check from your deployed Streamlit app; this local package build has no access to your Streamlit Secrets.')
-    st.write('Cache TTLs: games/odds 15 min; player rosters 1 hour; player logs and defensive samples 1 hour; teams 24 hours.')
+            directory = teams()
+            st.success(f'NBA team directory ready: {len(directory)} teams.')
+        except Exception as exc:
+            st.warning(f'Team directory unavailable: {type(exc).__name__}.')
+    st.markdown('[Official NBA injury report](https://www.nba.com/players/injury-report)')
+    st.info('NBA.com injury reports are published as PDFs. Automatic structured injury ingestion is not yet implemented; manual status overrides remain available. No provider key is required for NBA.com data.')
+    st.write('Cache TTLs: NBA schedule 10 min; rosters 1 hour; player game logs 6 hours; team directory 24 hours.')
     if st.button('CLEAR CACHED DATA', key='edge_clear_cache'):
+        clear_provider_cache()
         st.cache_data.clear()
-        st.success('Streamlit data cache cleared.')
+        st.success('NBA.com and application caches cleared.')

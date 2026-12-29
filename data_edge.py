@@ -1,192 +1,229 @@
-"""Ball Don't Lie data adapter with centralized auth, retries, pagination and diagnostics.
+"""NBA.com data adapter.
 
-The adapter never exposes credentials in exceptions or user-facing messages.
+Uses NBA.com's public stats endpoints (stats.nba.com) with browser-like headers.
+No Ball Don't Lie credential is read or required. NBA stats endpoints are public,
+undocumented/partner-style endpoints and may rate-limit or block cloud hosts; all
+such failures are surfaced as safe ProviderError diagnostics rather than fake data.
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import Any
-
 import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-BASE = "https://api.balldontlie.io/v1/"
+BASE = "https://stats.nba.com/stats/"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.nba.com/",
+    "Origin": "https://www.nba.com",
+    "x-nba-stats-origin": "stats",
+    "x-nba-stats-token": "true",
+}
 
+# Stable NBA.com team IDs; the NBA's team IDs are long-lived identifiers.
+TEAM_DIRECTORY = [
+    (1610612737,"Atlanta Hawks","ATL"),(1610612738,"Boston Celtics","BOS"),
+    (1610612751,"Brooklyn Nets","BKN"),(1610612766,"Charlotte Hornets","CHA"),
+    (1610612741,"Chicago Bulls","CHI"),(1610612739,"Cleveland Cavaliers","CLE"),
+    (1610612742,"Dallas Mavericks","DAL"),(1610612743,"Denver Nuggets","DEN"),
+    (1610612765,"Detroit Pistons","DET"),(1610612744,"Golden State Warriors","GSW"),
+    (1610612745,"Houston Rockets","HOU"),(1610612754,"Indiana Pacers","IND"),
+    (1610612746,"LA Clippers","LAC"),(1610612747,"Los Angeles Lakers","LAL"),
+    (1610612763,"Memphis Grizzlies","MEM"),(1610612748,"Miami Heat","MIA"),
+    (1610612749,"Milwaukee Bucks","MIL"),(1610612750,"Minnesota Timberwolves","MIN"),
+    (1610612740,"New Orleans Pelicans","NOP"),(1610612752,"New York Knicks","NYK"),
+    (1610612760,"Oklahoma City Thunder","OKC"),(1610612753,"Orlando Magic","ORL"),
+    (1610612755,"Philadelphia 76ers","PHI"),(1610612756,"Phoenix Suns","PHX"),
+    (1610612757,"Portland Trail Blazers","POR"),(1610612758,"Sacramento Kings","SAC"),
+    (1610612759,"San Antonio Spurs","SAS"),(1610612761,"Toronto Raptors","TOR"),
+    (1610612762,"Utah Jazz","UTA"),(1610612764,"Washington Wizards","WAS"),
+]
+TEAM_BY_ID = {x[0]: {"id":x[0],"full_name":x[1],"abbreviation":x[2]} for x in TEAM_DIRECTORY}
+TEAM_BY_NAME = {x[1]: x[0] for x in TEAM_DIRECTORY}
 
 class ProviderError(RuntimeError):
-    """Safe provider error carrying a diagnostic category and HTTP status."""
-
     def __init__(self, category: str, message: str, status_code: int | None = None):
         super().__init__(message)
-        self.category = category
-        self.status_code = status_code
+        self.category, self.status_code = category, status_code
 
 
-def _api_key() -> str:
-    try:
-        key = str(st.secrets.get("BDL_API_KEY", "")).strip()
-    except Exception:
-        key = ""
-    if not key:
-        raise ProviderError("configuration", "Add BDL_API_KEY to Streamlit Secrets.")
-    return key
-
-
-def _session() -> requests.Session:
-    session = requests.Session()
-    retry = Retry(
-        total=2,
-        connect=2,
-        read=2,
-        status=2,
-        backoff_factor=0.4,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset(["GET"]),
-        respect_retry_after_header=True,
-        raise_on_status=False,
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("https://", adapter)
-    return session
-
+def _session():
+    s = requests.Session()
+    retry = Retry(total=2, connect=2, read=1, status=2, backoff_factor=.6,
+                  status_forcelist=(429,500,502,503,504), allowed_methods=frozenset(["GET"]),
+                  respect_retry_after_header=True, raise_on_status=False)
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
+    s.mount("https://", adapter)
+    return s
 
 _SESSION = _session()
 
 
-def get(path: str, **params: Any) -> dict:
-    """GET one BDL endpoint and validate its JSON object response."""
-    key = _api_key()
-    url = BASE + path.lstrip("/")
-    try:
-        response = _SESSION.get(
-            url,
-            headers={"Authorization": key},
-            params=params,
-            timeout=(5, 25),
-        )
-    except requests.Timeout as exc:
-        raise ProviderError("timeout", f"Ball Don't Lie timed out while requesting {path}.") from exc
-    except requests.RequestException as exc:
-        raise ProviderError("network", f"Ball Don't Lie could not be reached for {path}.") from exc
+def _result_rows(payload: dict, preferred: str | None = None) -> list[dict]:
+    """Convert NBA resultSets/resultSet headers + rowSet to dictionaries."""
+    sets = payload.get("resultSets")
+    if sets is None and payload.get("resultSet") is not None:
+        sets = [payload["resultSet"]]
+    if isinstance(sets, dict):
+        sets = [sets]
+    if not isinstance(sets, list) or not sets:
+        raise ProviderError("invalid_schema", "NBA.com returned no resultSets in its response.")
+    chosen = next((x for x in sets if isinstance(x, dict) and (preferred is None or x.get("name") == preferred)), None)
+    if chosen is None:
+        chosen = next((x for x in sets if isinstance(x, dict)), None)
+    if not chosen:
+        raise ProviderError("invalid_schema", "NBA.com response contained no usable result set.")
+    headers, rows = chosen.get("headers"), chosen.get("rowSet")
+    if not isinstance(headers, list) or not isinstance(rows, list):
+        raise ProviderError("invalid_schema", "NBA.com result set is missing headers or rowSet.")
+    return [dict(zip(headers, row)) for row in rows if isinstance(row, (list, tuple))]
 
-    if response.status_code == 401:
-        raise ProviderError(
-            "unauthorized_or_tier",
-            f"Ball Don't Lie rejected access to {path} (HTTP 401). The key may be invalid, or this endpoint may not be included in the account tier.",
-            401,
-        )
-    if response.status_code == 403:
-        raise ProviderError("forbidden", f"Ball Don't Lie denied access to {path} (HTTP 403).", 403)
+
+def get(endpoint: str, **params: Any) -> dict:
+    """Call a public NBA.com stats endpoint; never requires an API key."""
+    endpoint = endpoint.strip("/")
+    try:
+        response = _SESSION.get(BASE + endpoint, params=params, headers=HEADERS, timeout=(8, 35))
+    except requests.Timeout as exc:
+        raise ProviderError("timeout", f"NBA.com timed out while requesting {endpoint}.") from exc
+    except requests.RequestException as exc:
+        raise ProviderError("network", f"NBA.com could not be reached for {endpoint}.") from exc
+    if response.status_code in (401,403):
+        raise ProviderError("blocked", f"NBA.com blocked this request to {endpoint} (HTTP {response.status_code}). This can occur on cloud hosts; no BDL key is involved.", response.status_code)
     if response.status_code == 404:
-        raise ProviderError("not_found", f"Ball Don't Lie endpoint or resource was not found: {path} (HTTP 404).", 404)
+        raise ProviderError("not_found", f"NBA.com endpoint/resource not found: {endpoint} (HTTP 404).", 404)
     if response.status_code == 429:
-        raise ProviderError("rate_limited", f"Ball Don't Lie rate limit reached for {path} (HTTP 429).", 429)
+        raise ProviderError("rate_limited", f"NBA.com rate-limited {endpoint} (HTTP 429).", 429)
     if response.status_code >= 500:
-        raise ProviderError("provider_outage", f"Ball Don't Lie is temporarily unavailable for {path} (HTTP {response.status_code}).", response.status_code)
+        raise ProviderError("provider_outage", f"NBA.com temporarily failed for {endpoint} (HTTP {response.status_code}).", response.status_code)
     if not response.ok:
-        raise ProviderError("request_error", f"Ball Don't Lie rejected {path} (HTTP {response.status_code}).", response.status_code)
+        raise ProviderError("request_error", f"NBA.com returned HTTP {response.status_code} for {endpoint}.", response.status_code)
     try:
         payload = response.json()
     except ValueError as exc:
-        raise ProviderError("invalid_json", f"Ball Don't Lie returned invalid JSON for {path}.") from exc
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), (list, dict)):
-        raise ProviderError("invalid_schema", f"Ball Don't Lie returned an unexpected response format for {path}.")
+        raise ProviderError("invalid_json", f"NBA.com returned a non-JSON response for {endpoint}; it may have served a block page.") from exc
+    if not isinstance(payload, dict):
+        raise ProviderError("invalid_schema", f"NBA.com returned an unexpected payload for {endpoint}.")
     return payload
 
 
-def pages(path: str, max_pages: int = 100, **params: Any) -> list[dict]:
-    """Read every cursor page, stop on missing/repeated cursor, de-duplicate IDs."""
-    rows: list[dict] = []
-    cursor = None
-    seen_cursors = set()
-    seen_ids = set()
-    for _ in range(max_pages):
-        query = {**params, "per_page": 100}
-        if cursor is not None:
-            query["cursor"] = cursor
-        payload = get(path, **query)
-        page_rows = payload.get("data", [])
-        if not isinstance(page_rows, list):
-            raise ProviderError("invalid_schema", f"Ball Don't Lie returned non-list data for {path}.")
-        for row in page_rows:
-            if not isinstance(row, dict):
-                continue
-            row_id = row.get("id")
-            if row_id is None or row_id not in seen_ids:
-                rows.append(row)
-                if row_id is not None:
-                    seen_ids.add(row_id)
-        next_cursor = (payload.get("meta") or {}).get("next_cursor")
-        if next_cursor is None:
-            break
-        if next_cursor in seen_cursors:
-            raise ProviderError("pagination_cycle", f"Ball Don't Lie repeated a pagination cursor for {path}; results may be incomplete.")
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-    else:
-        if cursor is not None:
-            raise ProviderError("pagination_limit", f"Ball Don't Lie exceeded the {max_pages}-page safety limit for {path}; results may be incomplete.")
-    return rows
+def _season_label(season: int | str) -> str:
+    if isinstance(season, str) and "-" in season: return season
+    start = int(season)
+    return f"{start}-{str((start + 1) % 100).zfill(2)}"
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def teams() -> list[dict]:
-    return pages("teams")
+    return [dict(x) for x in TEAM_BY_ID.values()]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def roster(team_ids: tuple[int, ...]) -> list[dict]:
-    """Prefer active players; fall back to all team-assigned player records.
+def roster(team_ids: tuple[int, ...], season: int | str | None = None) -> list[dict]:
+    season = _season_label(season or _current_season_start())
+    out, seen = [], set()
+    for team_id in tuple(int(x) for x in team_ids):
+        team = TEAM_BY_ID.get(team_id)
+        if not team: continue
+        payload = get("commonteamroster", LeagueID="00", Season=season, TeamID=team_id)
+        for row in _result_rows(payload, "CommonTeamRoster"):
+            pid = int(row.get("PLAYER_ID") or 0)
+            if not pid or pid in seen: continue
+            seen.add(pid)
+            name = str(row.get("PLAYER") or row.get("PLAYER_NAME") or "").strip()
+            parts = name.split(" ", 1)
+            out.append({"id":pid,"first_name":parts[0] if parts else "","last_name":parts[1] if len(parts)>1 else "",
+                        "position":str(row.get("POSITION") or ""),"team":dict(team),
+                        "jersey_number":row.get("NUM"),"height":row.get("HEIGHT"),"weight":row.get("WEIGHT"),
+                        "experience":row.get("EXP"),"source":"NBA.com CommonTeamRoster"})
+    return out
 
-    /players/active requires ALL-STAR or higher according to current BDL docs.
-    /players is documented as available on Free and supports team_ids[].
-    """
-    team_ids = tuple(int(t) for t in team_ids)
-    try:
-        rows = pages("players/active", **{"team_ids[]": list(team_ids)})
-    except ProviderError as exc:
-        if exc.status_code != 401:
-            raise
-        # This endpoint is documented as free and returns all player records.
-        # A failed fallback will propagate the safe error rather than hiding it.
-        rows = pages("players", **{"team_ids[]": list(team_ids)})
-    filtered = [p for p in rows if ((p.get("team") or {}).get("id") in team_ids)]
-    # Defensive deduplication by provider player ID.
-    by_id = {p.get("id"): p for p in filtered if p.get("id") is not None}
-    return list(by_id.values())
+
+def _current_season_start():
+    d = date.today()
+    return d.year if d.month >= 10 else d.year - 1
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def logs(ids: tuple[int, ...], season: int) -> dict:
-    result = {i: [] for i in ids}
-    for start in range(0, len(ids), 10):
-        for row in pages("stats", **{"player_ids[]": list(ids[start:start + 10]), "seasons[]": season}):
-            pid = (row.get("player") or {}).get("id")
-            if pid in result:
-                result[pid].append(row)
-    for values in result.values():
-        values.sort(key=lambda g: g.get("game", {}).get("date", ""), reverse=True)
+def _date_sort_key(raw):
+    text = str(raw or "")
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%m/%d/%Y", "%Y-%m-%dT%H:%M:%S"):
+        try: return datetime.strptime(text[:len(datetime.now().strftime(fmt))], fmt).timestamp()
+        except ValueError: pass
+    try: return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError: return 0.0
+
+
+def _normalize_log(row: dict) -> dict:
+    team_id = int(row.get("TEAM_ID") or 0)
+    team = TEAM_BY_ID.get(team_id, {"id":team_id,"full_name":row.get("TEAM_NAME") or "Unknown","abbreviation":row.get("TEAM_ABBREVIATION") or ""})
+    matchup = str(row.get("MATCHUP") or "")
+    # Matchup values look like "LAL vs. DEN" or "LAL @ DEN".
+    abbreviations = matchup.replace("vs.", " ").replace("@", " ").split()
+    home_id = visitor_id = None
+    if len(abbreviations) >= 2:
+        first, second = abbreviations[0], abbreviations[1]
+        by_abbr = {v["abbreviation"]: k for k,v in TEAM_BY_ID.items()}
+        a, b = by_abbr.get(first), by_abbr.get(second)
+        if "@" in matchup: visitor_id, home_id = a, b
+        else: home_id, visitor_id = a, b
+    def num(k):
+        v = row.get(k)
+        try: return float(v) if v not in (None, "", "-", "N/A") else 0.0
+        except (ValueError, TypeError): return 0.0
+    return {"pts":num("PTS"),"reb":num("REB"),"ast":num("AST"),"min":str(row.get("MIN") or "0"),
+            "fga":num("FGA"),"fgm":num("FGM"),"fg3a":num("FG3A"),"fg3m":num("FG3M"),
+            "fta":num("FTA"),"ftm":num("FTM"),"fg_pct":num("FG_PCT"),"fg3_pct":num("FG3_PCT"),"ft_pct":num("FT_PCT"),
+            "player":{"id":int(row.get("PLAYER_ID") or 0),"full_name":row.get("PLAYER_NAME") or ""},
+            "team":team,"game":{"id":str(row.get("GAME_ID") or ""),"date":str(row.get("GAME_DATE") or ""),
+                                 "home_team_id":home_id,"visitor_team_id":visitor_id,"matchup":matchup},
+            "matchup":matchup,"wl":row.get("WL"),"source":"NBA.com PlayerGameLogs"}
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _all_player_logs(season_label: str) -> list[dict]:
+    payload = get("playergamelogs", LeagueID="00", Season=season_label, SeasonType="Regular Season",
+                  PerMode="Totals", PlayerID="", TeamID="")
+    return _result_rows(payload, "PlayerGameLogs")
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def logs(ids: tuple[int, ...], season: int | str) -> dict:
+    wanted = set(int(x) for x in ids)
+    result = {pid:[] for pid in wanted}
+    for raw in _all_player_logs(_season_label(season)):
+        pid = int(raw.get("PLAYER_ID") or 0)
+        if pid in wanted:
+            result[pid].append(_normalize_log(raw))
+    for values in result.values(): values.sort(key=lambda x: _date_sort_key(x["game"]["date"]), reverse=True)
     return result
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def games_for_date(game_date: str) -> list[dict]:
+    payload = get("scoreboardv3", GameDate=game_date, LeagueID="00")
+    scoreboard = payload.get("scoreboard") or {}
+    games = scoreboard.get("games") or []
+    out = []
+    for g in games:
+        home, away = g.get("homeTeam") or {}, g.get("awayTeam") or {}
+        if not home.get("teamName") or not away.get("teamName"): continue
+        out.append({"id":g.get("gameId"),"gameTimeUTC":g.get("gameTimeUTC"),
+                    "homeTeam":home,"awayTeam":away,"gameStatusText":g.get("gameStatusText"),
+                    "gameStatus":g.get("gameStatus"),"source":"NBA.com ScoreboardV3"})
+    return out
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def defensive_logs(team_ids: tuple[int, ...], season: int, limit: int = 15):
-    """Selected-game opponents' position sample, NOT an NBA-wide league average."""
-    from collections import defaultdict
-    from engine import position
-    result = {t: defaultdict(list) for t in team_ids}
-    league = defaultdict(list)
-    for tid in team_ids:
-        games = pages("games", **{"team_ids[]": tid, "seasons[]": season})
-        finished = [g for g in games if str(g.get("status", "")).lower() in ("final", "final/ot")]
-        finished.sort(key=lambda g: g.get("date", ""), reverse=True)
-        for game in finished[:limit]:
-            rows = pages("stats", **{"game_ids[]": game["id"]})
-            for row in rows:
-                if (row.get("team") or {}).get("id") == tid or not row.get("min"):
-                    continue
-                pos = position(row.get("player", {}))
-                result[tid][pos].append(row)
-                league[pos].append(row)
-    return dict(result), dict(league)
+    # No selected-team-only sample is mislabeled as a league-wide DvP baseline.
+    return {int(t): {} for t in team_ids}, {}
+
+
+def clear_provider_cache():
+    for fn in (teams, roster, _all_player_logs, logs, games_for_date, defensive_logs):
+        try: fn.clear()
+        except Exception: pass
