@@ -146,7 +146,10 @@ else:
                 st.error(f"NBA schedule unavailable: {exc}")
                 st.caption("Open Settings → Provider status & diagnostics to see each provider response separately. The error above now includes ESPN, The Odds API (if configured), and NBA.com outcomes.")
             except Exception as exc:
-                st.error(f"NBA schedule could not be loaded ({type(exc).__name__}).")
+                # Keep the exception class visible, but include a bounded message
+                # so an unexpected provider/schema error is actionable in Cloud logs.
+                detail = str(exc).strip()[:240] or "No additional error details."
+                st.error(f"NBA schedule could not be loaded ({type(exc).__name__}): {detail}")
         schedule_events = []
     else:
         st.caption(f"Schedule loaded for {day.isoformat()}.")

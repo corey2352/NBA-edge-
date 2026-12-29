@@ -251,3 +251,24 @@ def test_normalize_nba_game_does_not_mistake_espn_id_for_odds_id():
     normalized = __import__('core').normalize_nba_game(row)
     assert normalized['id'] == 'espn-only-1'
     assert normalized['odds_api_event_id'] is None
+
+
+@pytest.mark.parametrize("event", [None, "bad-event", {}, {"competitions": [None]},
+                                    {"competitions": [{"competitors": [None]}]},
+                                    {"competitions": [{"competitors": [
+                                        {"homeAway": "home", "team": "bad"},
+                                        {"homeAway": "away", "team": {}}
+                                    ]}]}])
+def test_malformed_espn_events_are_skipped(event):
+    assert data_edge._normalize_espn_event(event) is None
+
+
+def test_espn_event_with_malformed_optional_status_and_venue_is_safe():
+    event = {"id": "safe1", "date": "2026-12-29T23:00:00Z",
+             "competitions": [{"competitors": [
+                 {"homeAway": "home", "team": {"abbreviation": "BOS", "displayName": "Boston Celtics"}},
+                 {"homeAway": "away", "team": {"abbreviation": "NYK", "displayName": "New York Knicks"}}
+             ], "status": "bad", "venue": "bad"}]}
+    row = data_edge._normalize_espn_event(event)
+    assert row and row["id"] == "safe1"
+    assert row["gameStatusText"] == "Scheduled"

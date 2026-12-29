@@ -161,21 +161,32 @@ def _espn_team(team: dict) -> dict:
 
 
 def _normalize_espn_event(event: dict) -> dict | None:
-    """Normalize ESPN event/competition/competitor objects to legacy game shape."""
-    competitions = event.get("competitions") or []
-    if not competitions:
+    """Normalize one untrusted ESPN event without allowing malformed JSON to crash the schedule."""
+    if not isinstance(event, dict):
+        return None
+    competitions = event.get("competitions")
+    if not isinstance(competitions, list) or not competitions or not isinstance(competitions[0], dict):
         return None
     competition = competitions[0]
-    competitors = competition.get("competitors") or []
+    competitors = competition.get("competitors")
+    if not isinstance(competitors, list):
+        return None
+    competitors = [x for x in competitors if isinstance(x, dict)]
     home = next((x for x in competitors if x.get("homeAway") == "home"), None)
     away = next((x for x in competitors if x.get("homeAway") == "away"), None)
     if not home or not away:
         return None
-    ht, at = home.get("team") or {}, away.get("team") or {}
+    ht, at = home.get("team"), away.get("team")
+    if not isinstance(ht, dict) or not isinstance(at, dict):
+        return None
     if not ht.get("abbreviation") or not at.get("abbreviation"):
         return None
-    status = (competition.get("status") or {}).get("type") or {}
-    venue = competition.get("venue") or {}
+    status_obj = competition.get("status")
+    status_obj = status_obj if isinstance(status_obj, dict) else {}
+    status = status_obj.get("type")
+    status = status if isinstance(status, dict) else {}
+    venue = competition.get("venue")
+    venue = venue if isinstance(venue, dict) else {}
     return {"id": str(event.get("id") or competition.get("id") or ""),
         "gameId": str(event.get("id") or competition.get("id") or ""),
         "gameTimeUTC": event.get("date"), "gameStatusText": status.get("detail") or status.get("shortDetail") or status.get("description") or "Scheduled",
@@ -190,8 +201,11 @@ def _normalize_espn_event(event: dict) -> dict | None:
 @st.cache_data(ttl=300, show_spinner=False)
 def _espn_games(game_date: str) -> list[dict]:
     payload = _espn_request(game_date)
-    rows = [_normalize_espn_event(x) for x in payload.get("events", [])]
-    return [x for x in rows if x]
+    events = payload.get("events")
+    if not isinstance(events, list):
+        raise ProviderError("invalid_schema", "ESPN scoreboard events were not a list.")
+    rows = [_normalize_espn_event(x) for x in events]
+    return [x for x in rows if isinstance(x, dict)]
 
 
 

@@ -107,7 +107,11 @@ def parse_props(event, market):
 def normalize_nba_game(row):
     """Normalize ESPN or NBA.com scoreboard records to the existing event shape."""
     from datetime import timezone
-    home, away = row.get("homeTeam") or {}, row.get("awayTeam") or {}
+    if not isinstance(row, dict):
+        return None
+    home, away = row.get("homeTeam"), row.get("awayTeam")
+    home = home if isinstance(home, dict) else {}
+    away = away if isinstance(away, dict) else {}
     home_name = home.get("displayName") or home.get("teamName") or ""
     away_name = away.get("displayName") or away.get("teamName") or ""
     if home.get("teamCity") and home_name == home.get("teamName"):
@@ -122,7 +126,7 @@ def normalize_nba_game(row):
             start = datetime.fromisoformat(str(raw_start).replace("Z", "+00:00"))
             if start.tzinfo is None:
                 start = start.replace(tzinfo=timezone.utc)
-        except ValueError:
+        except (ValueError, TypeError, OverflowError):
             return None
     else:
         raw_date = str(row.get("gameDate") or row.get("gameDateEst") or "")[:10]
