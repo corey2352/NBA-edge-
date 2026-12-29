@@ -50,6 +50,9 @@ def minutes(game):
 
 def project(played, stat):
     """Expected minutes (recent games count more) times per-minute rate."""
+    played = [g for g in played if minutes(g) > 0]
+    if not played:
+        return 0.0, 0.0
     mins = [minutes(g) for g in played]
     expected = 0.6 * sum(mins[:5]) / len(mins[:5]) + 0.4 * sum(mins[:15]) / len(mins[:15])
     rate = sum(g[k] for g in played[:20] for k in STATS[stat]) / sum(mins[:20])

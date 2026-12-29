@@ -6,6 +6,7 @@ import streamlit as st
 
 import props
 import slip
+import edge_ui
 from core import CT, parse_games
 
 st.set_page_config(page_title="NBA Edge AI", page_icon="🏀")
@@ -36,18 +37,32 @@ def fetch(key):
     return r.json(), datetime.now(CT)
 
 
-page = st.radio("Page", ["Today", "Players", "Slip checker"], horizontal=True)
+nav = ["Today", "Players", "Matchups", "Injuries", "Scenarios", "Results", "Settings", "Slip checker"]
+if st.session_state.get("edge_nav") not in nav:
+    st.session_state.edge_nav = "Today"
+page = st.selectbox("Page", nav, key="edge_nav")
 today = datetime.now(CT).date()
 if page == "Slip checker":
     slip.render(today)
     st.stop()
-if page == "Players":
-    try:
-        props.render(fetch(st.secrets["ODDS_API_KEY"])[0], today)
-    except (KeyError, requests.RequestException, RuntimeError):
-        st.error("Couldn't load games. Check your odds key.")
+if page == "Settings":
+    st.title("Settings and data status")
+    for key in ("ODDS_API_KEY", "BDL_API_KEY", "ANTHROPIC_API_KEY"):
+        st.write(f"{key}: {'configured' if key in st.secrets else 'not configured'}")
+    st.caption("Credentials are managed in Streamlit Secrets. Deployment not verified.")
     st.stop()
-
+if page == "Results":
+    st.title("Results")
+    st.info("Persistent projection history and backtesting require durable storage and scheduled pregame snapshots. Not implemented yet.")
+    st.stop()
+try:
+    events, fetched = fetch(st.secrets["ODDS_API_KEY"])
+except (KeyError, requests.RequestException, RuntimeError) as exc:
+    st.error(f"Couldn't load games: {exc}")
+    st.stop()
+if page != "Today":
+    edge_ui.render(events, today, page)
+    st.stop()
 st.title("Today’s slate")
 day = st.date_input("Date", datetime.now(CT).date())
 search = st.text_input("Search team").lower()
@@ -76,3 +91,6 @@ for g in games:
         st.caption(f"{g['start']:%I:%M %p} CT")
         st.markdown(f"Home spread **{show(g['spread'], '+.1f')}**, total **{show(g['total'])}**")
         st.markdown(f"Implied: away **{show(g['away_implied'])}**, home **{show(g['home_implied'])}**")
+
+st.divider()
+edge_ui.render(events, today, "Today")
