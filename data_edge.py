@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 from datetime import timezone
+from zoneinfo import ZoneInfo
+import os
 import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
@@ -17,6 +19,8 @@ from urllib3.util.retry import Retry
 
 BASE = "https://stats.nba.com/stats/"
 ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ODDS_API_BASE = "https://api.the-odds-api.com/v4"
+CT = ZoneInfo("America/Chicago")
 ESPN_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; NBAEdge/1.0)", "Accept": "application/json"}
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -127,7 +131,7 @@ def get(endpoint: str, **params: Any) -> dict:
 def _espn_request(game_date: str) -> dict:
     """Fetch ESPN's public scoreboard with a bounded request and strict JSON validation."""
     try:
-        response = requests.get(ESPN_SCOREBOARD, params={"dates": game_date.replace("-", "")},
+        response = requests.get(ESPN_SCOREBOARD, params={"dates": game_date.replace("-", ""), "limit": 500},
                                 headers=ESPN_HEADERS, timeout=(3, 8))
     except requests.Timeout as exc:
         _diagnostic("ESPN schedule", False, message="Request timed out")
@@ -189,6 +193,106 @@ def _espn_games(game_date: str) -> list[dict]:
     rows = [_normalize_espn_event(x) for x in payload.get("events", [])]
     return [x for x in rows if x]
 
+
+
+def _odds_api_request(path: str, api_key: str, params: dict | None = None):
+    """Call The Odds API with bounded timeout; never include the key in diagnostics."""
+    if not api_key:
+        raise ProviderError("missing_key", "ODDS_API_KEY is not configured.")
+    query = dict(params or {})
+    query["apiKey"] = api_key
+    try:
+        response = requests.get(f"{ODDS_API_BASE}/{path.lstrip('/')}", params=query,
+                                headers={"User-Agent": "NBAEdge/1.0", "Accept": "application/json"},
+                                timeout=(3, 8))
+    except requests.Timeout as exc:
+        raise ProviderError("timeout", "The Odds API request timed out.") from exc
+    except requests.RequestException as exc:
+        raise ProviderError("network", f"The Odds API could not be reached ({type(exc).__name__}).") from exc
+    if response.status_code == 401:
+        raise ProviderError("unauthorized", "The Odds API rejected ODDS_API_KEY (HTTP 401).", 401)
+    if response.status_code == 429:
+        raise ProviderError("rate_limited", "The Odds API request allowance or rate limit was reached (HTTP 429).", 429)
+    if not response.ok:
+        raise ProviderError("request_error", f"The Odds API returned HTTP {response.status_code}.", response.status_code)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ProviderError("invalid_json", "The Odds API returned invalid JSON.", response.status_code) from exc
+    if not isinstance(payload, list):
+        raise ProviderError("invalid_schema", "The Odds API returned an unexpected response structure.", response.status_code)
+    return payload, response
+
+
+def _team_key(value: str) -> str:
+    return " ".join(str(value or "").lower().replace("la clippers", "los angeles clippers").split())
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def odds_events_for_date(game_date: str, api_key: str) -> list[dict]:
+    """Retrieve current NBA event markets for the selected Central-calendar date.
+
+    The Odds API only returns events currently listed by bookmakers. This is not
+    a historical schedule endpoint and an empty result is not proof of no games.
+    """
+    payload, response = _odds_api_request(
+        "sports/basketball_nba/odds", api_key,
+        {"regions": "us", "markets": "spreads,totals", "oddsFormat": "american", "dateFormat": "iso"},
+    )
+    out = []
+    for event in payload:
+        try:
+            starts = datetime.fromisoformat(str(event.get("commence_time", "")).replace("Z", "+00:00"))
+            if starts.astimezone(CT).date().isoformat() != game_date:
+                continue
+        except (ValueError, TypeError):
+            continue
+        home_name, away_name = event.get("home_team"), event.get("away_team")
+        if not home_name or not away_name or not event.get("id"):
+            continue
+        out.append({**event, "id": str(event["id"]), "odds_api_event_id": str(event["id"]),
+                    "commence_time": starts.isoformat(), "home_team": home_name,
+                    "away_team": away_name, "bookmakers": event.get("bookmakers") or [],
+                    "schedule_source": "The Odds API events/markets"})
+    _diagnostic("The Odds API markets", True, response.status_code,
+                f"{len(out)} event(s); {response.headers.get('x-requests-remaining', 'quota unknown')} requests remaining")
+    return out
+
+
+def _attach_odds_markets(schedule_rows: list[dict], odds_rows: list[dict]) -> list[dict]:
+    """Join odds to ESPN schedule using both team names and a close start time."""
+    odds_by_teams = {}
+    for item in odds_rows:
+        odds_by_teams[(_team_key(item.get("home_team")), _team_key(item.get("away_team")))] = item
+    for row in schedule_rows:
+        home = row.get("homeTeam") or {}
+        away = row.get("awayTeam") or {}
+        hn = home.get("teamName") or home.get("displayName") or ""
+        an = away.get("teamName") or away.get("displayName") or ""
+        item = odds_by_teams.get((_team_key(hn), _team_key(an)))
+        if not item:
+            continue
+        row["bookmakers"] = item.get("bookmakers") or []
+        row["odds_api_event_id"] = item.get("id")
+        row["odds_source"] = "The Odds API"
+    return schedule_rows
+
+
+def _odds_schedule_rows(odds_rows: list[dict]) -> list[dict]:
+    """Convert Odds API event objects to the application's legacy schedule shape."""
+    abbr_by_name = {name.lower(): abbr for _, name, abbr in TEAM_DIRECTORY}
+    rows = []
+    for item in odds_rows:
+        home, away = item.get("home_team", ""), item.get("away_team", "")
+        home_abbr, away_abbr = abbr_by_name.get(home.lower()), abbr_by_name.get(away.lower())
+        rows.append({"id": str(item.get("id") or ""), "gameId": str(item.get("id") or ""),
+            "gameTimeUTC": item.get("commence_time"), "gameStatusText": "Scheduled", "gameStatus": "pre",
+            "homeTeam": {"teamName": home, "teamCity": "", "teamTricode": home_abbr, "score": None},
+            "awayTeam": {"teamName": away, "teamCity": "", "teamTricode": away_abbr, "score": None},
+            "home_team_abbreviation": home_abbr, "away_team_abbreviation": away_abbr,
+            "bookmakers": item.get("bookmakers") or [], "odds_api_event_id": str(item.get("id") or ""),
+            "schedule_source": "The Odds API", "source": "The Odds API"})
+    return rows
 
 def _season_label(season: int | str) -> str:
     if isinstance(season, str) and "-" in season: return season
@@ -282,15 +386,48 @@ def logs(ids: tuple[int, ...], season: int | str) -> dict:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def games_for_date(game_date: str) -> list[dict]:
-    """ESPN-first schedule; NBA.com fallback. Empty ESPN slate is a valid response."""
+def games_for_date(game_date: str, odds_api_key: str = "") -> list[dict]:
+    """Load ESPN schedule first; independently enrich/fallback with The Odds API.
+
+    NBA.com is the final optional fallback only. All provider failures are kept
+    in diagnostics so the UI no longer masks an ESPN failure as an NBA.com-only
+    message.
+    """
+    failures = []
     try:
         games = _espn_games(game_date)
         _diagnostic("Schedule", True, message=f"ESPN · {len(games)} game(s)")
+        if odds_api_key:
+            try:
+                odds_rows = odds_events_for_date(game_date, odds_api_key)
+                if not games and odds_rows:
+                    games = _odds_schedule_rows(odds_rows)
+                    _diagnostic("Schedule", True, message=f"The Odds API fallback for empty ESPN slate · {len(games)} game(s)")
+                else:
+                    games = _attach_odds_markets(games, odds_rows)
+            except ProviderError as odds_error:
+                failures.append(f"The Odds API: {odds_error.category} — {odds_error}")
+                _diagnostic("The Odds API markets", False, odds_error.status_code,
+                            f"{odds_error.category}: {odds_error}")
         return games
     except ProviderError as espn_error:
-        _diagnostic("ESPN schedule", False, espn_error.status_code, f"{espn_error.category}: {espn_error}")
-    # NBA.com is deliberately secondary: it cannot delay or block ESPN success.
+        failures.append(f"ESPN: {espn_error.category} — {espn_error}")
+        _diagnostic("ESPN schedule", False, espn_error.status_code,
+                    f"{espn_error.category}: {espn_error}")
+
+    if odds_api_key:
+        try:
+            odds_rows = odds_events_for_date(game_date, odds_api_key)
+            if odds_rows:
+                games = _odds_schedule_rows(odds_rows)
+                _diagnostic("Schedule", True, message=f"The Odds API fallback · {len(games)} listed game(s)")
+                return games
+            failures.append("The Odds API: no bookmaker-listed events for this date")
+        except ProviderError as odds_error:
+            failures.append(f"The Odds API: {odds_error.category} — {odds_error}")
+            _diagnostic("The Odds API markets", False, odds_error.status_code,
+                        f"{odds_error.category}: {odds_error}")
+
     try:
         payload = get("scoreboardv3", GameDate=game_date, LeagueID="00")
         scoreboard = payload.get("scoreboard") or {}
@@ -307,9 +444,11 @@ def games_for_date(game_date: str) -> list[dict]:
         _diagnostic("Schedule", True, message=f"NBA.com fallback · {len(out)} game(s)")
         return out
     except ProviderError as nba_error:
-        _diagnostic("NBA.com schedule", False, nba_error.status_code, f"{nba_error.category}: {nba_error}")
-        raise ProviderError("all_providers_failed",
-            f"ESPN failed and NBA.com fallback failed ({nba_error.category}). Use Refresh to retry.", nba_error.status_code) from nba_error
+        failures.append(f"NBA.com: {nba_error.category} — {nba_error}")
+        _diagnostic("NBA.com schedule", False, nba_error.status_code,
+                    f"{nba_error.category}: {nba_error}")
+        raise ProviderError("all_providers_failed", "All schedule providers failed. " + " | ".join(failures),
+                            nba_error.status_code) from nba_error
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -319,6 +458,6 @@ def defensive_logs(team_ids: tuple[int, ...], season: int, limit: int = 15):
 
 
 def clear_provider_cache():
-    for fn in (teams, roster, _all_player_logs, logs, games_for_date, _espn_games, defensive_logs):
+    for fn in (teams, roster, _all_player_logs, logs, games_for_date, _espn_games, odds_events_for_date, defensive_logs):
         try: fn.clear()
         except Exception: pass

@@ -152,3 +152,102 @@ def test_espn_timeout_is_reported_without_retry(monkeypatch):
     with pytest.raises(data_edge.ProviderError) as err:
         data_edge._espn_request("2026-12-29")
     assert err.value.category == "timeout"
+
+
+def test_odds_api_event_normalizes_as_schedule_and_keeps_market_id(monkeypatch):
+    event = {
+        'id': 'odds-123', 'home_team': 'Boston Celtics', 'away_team': 'New York Knicks',
+        'commence_time': '2026-12-30T01:00:00Z', 'bookmakers': [
+            {'key': 'testbook', 'markets': [
+                {'key': 'spreads', 'last_update': '2026-12-29T12:00:00Z', 'outcomes': [
+                    {'name': 'Boston Celtics', 'point': -4.5}, {'name': 'New York Knicks', 'point': 4.5}]},
+                {'key': 'totals', 'last_update': '2026-12-29T12:00:00Z', 'outcomes': [
+                    {'name': 'Over', 'point': 221.5}, {'name': 'Under', 'point': 221.5}]}
+            ]}
+        ]
+    }
+    class Response:
+        status_code = 200
+        ok = True
+        headers = {'x-requests-remaining': '499'}
+        def json(self): return [event]
+    monkeypatch.setattr(data_edge.requests, 'get', lambda *a, **k: Response())
+    rows = data_edge.odds_events_for_date('2026-12-29', 'test-secret')
+    assert rows[0]['id'] == 'odds-123'
+    assert rows[0]['odds_api_event_id'] == 'odds-123'
+    assert rows[0]['bookmakers'][0]['markets'][0]['key'] == 'spreads'
+
+
+def test_attach_odds_to_espn_event_matches_clippers_alias():
+    schedule = [{
+        'id': 'espn-1',
+        'homeTeam': {'teamName': 'Los Angeles Clippers'},
+        'awayTeam': {'teamName': 'Boston Celtics'},
+    }]
+    odds = [{
+        'id': 'odds-1', 'home_team': 'LA Clippers', 'away_team': 'Boston Celtics',
+        'bookmakers': [{'key': 'book', 'markets': []}],
+    }]
+    result = data_edge._attach_odds_markets(schedule, odds)
+    assert result[0]['id'] == 'espn-1'
+    assert result[0]['odds_api_event_id'] == 'odds-1'
+    assert result[0]['odds_source'] == 'The Odds API'
+
+
+def test_games_for_date_uses_odds_api_fallback_before_nba(monkeypatch):
+    monkeypatch.setattr(data_edge, '_espn_games', lambda day: (_ for _ in ()).throw(data_edge.ProviderError('timeout', 'ESPN timeout')))
+    monkeypatch.setattr(data_edge, 'odds_events_for_date', lambda day, key: [{
+        'id': 'odds-9', 'home_team': 'Boston Celtics', 'away_team': 'New York Knicks',
+        'commence_time': '2026-12-30T01:00:00Z', 'bookmakers': []
+    }])
+    monkeypatch.setattr(data_edge, 'get', lambda *a, **k: (_ for _ in ()).throw(AssertionError('NBA fallback should not be called')))
+    rows = data_edge.games_for_date('2026-12-29', 'test-key')
+    assert rows[0]['id'] == 'odds-9'
+    assert rows[0]['homeTeam']['teamTricode'] == 'BOS'
+
+
+def test_games_for_date_error_reports_all_providers(monkeypatch):
+    monkeypatch.setattr(data_edge, '_espn_games', lambda day: (_ for _ in ()).throw(data_edge.ProviderError('timeout', 'ESPN timed out')))
+    monkeypatch.setattr(data_edge, 'odds_events_for_date', lambda day, key: (_ for _ in ()).throw(data_edge.ProviderError('unauthorized', 'Bad key', 401)))
+    monkeypatch.setattr(data_edge, 'get', lambda *a, **k: (_ for _ in ()).throw(data_edge.ProviderError('blocked', 'NBA blocked', 403)))
+    with pytest.raises(data_edge.ProviderError) as err:
+        data_edge.games_for_date('2026-12-29', 'bad-key')
+    assert 'ESPN: timeout' in str(err.value)
+    assert 'The Odds API: unauthorized' in str(err.value)
+    assert 'NBA.com: blocked' in str(err.value)
+
+
+def test_normalize_nba_game_preserves_odds_provider_event_id_and_markets():
+    row = {
+        'id': 'espn-1', 'gameTimeUTC': '2026-12-30T01:00:00Z',
+        'homeTeam': {'teamName': 'Boston Celtics', 'teamTricode': 'BOS'},
+        'awayTeam': {'teamName': 'New York Knicks', 'teamTricode': 'NYK'},
+        'odds_api_event_id': 'odds-1', 'bookmakers': [{'key': 'book', 'markets': []}],
+    }
+    normalized = __import__('core').normalize_nba_game(row)
+    assert normalized['id'] == 'espn-1'
+    assert normalized['odds_api_event_id'] == 'odds-1'
+    assert normalized['bookmakers'][0]['key'] == 'book'
+
+
+def test_odds_schedule_used_when_espn_returns_valid_but_empty_slate(monkeypatch):
+    monkeypatch.setattr(data_edge, '_espn_games', lambda day: [])
+    monkeypatch.setattr(data_edge, 'odds_events_for_date', lambda day, key: [{
+        'id': 'odds-empty-fallback', 'home_team': 'Boston Celtics', 'away_team': 'New York Knicks',
+        'commence_time': '2026-12-30T01:00:00Z', 'bookmakers': []
+    }])
+    rows = data_edge.games_for_date('2026-12-29', 'test-key')
+    assert len(rows) == 1
+    assert rows[0]['id'] == 'odds-empty-fallback'
+    assert rows[0]['schedule_source'] == 'The Odds API'
+
+
+def test_normalize_nba_game_does_not_mistake_espn_id_for_odds_id():
+    row = {
+        'id': 'espn-only-1', 'gameTimeUTC': '2026-12-30T01:00:00Z',
+        'homeTeam': {'teamName': 'Boston Celtics', 'teamTricode': 'BOS'},
+        'awayTeam': {'teamName': 'New York Knicks', 'teamTricode': 'NYK'},
+    }
+    normalized = __import__('core').normalize_nba_game(row)
+    assert normalized['id'] == 'espn-only-1'
+    assert normalized['odds_api_event_id'] is None

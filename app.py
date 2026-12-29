@@ -132,7 +132,11 @@ else:
         if st.button("Load NBA schedule", key="edge_load_schedule", use_container_width=True):
             try:
                 with st.spinner("Loading NBA schedule..."):
-                    schedule_rows = games_for_date(day.isoformat())
+                    try:
+                        odds_key = str(st.secrets.get("ODDS_API_KEY", "") or os.getenv("ODDS_API_KEY", "")).strip()
+                    except Exception:
+                        odds_key = str(os.getenv("ODDS_API_KEY", "")).strip()
+                    schedule_rows = games_for_date(day.isoformat(), odds_key)
                     schedule_events = [
                         x for x in (normalize_nba_game(row) for row in schedule_rows) if x
                     ]
@@ -140,6 +144,7 @@ else:
                 st.rerun()
             except ProviderError as exc:
                 st.error(f"NBA schedule unavailable: {exc}")
+                st.caption("Open Settings → Provider status & diagnostics to see each provider response separately. The error above now includes ESPN, The Odds API (if configured), and NBA.com outcomes.")
             except Exception as exc:
                 st.error(f"NBA schedule could not be loaded ({type(exc).__name__}).")
         schedule_events = []

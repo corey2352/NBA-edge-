@@ -336,7 +336,11 @@ def _settings():
     if st.button('TEST SCHEDULE PROVIDERS', key='edge_test_nba_access', use_container_width=True):
         try:
             from datetime import date
-            rows = __import__('data_edge').games_for_date(date.today().isoformat())
+            try:
+                odds_key = str(st.secrets.get("ODDS_API_KEY", "") or "").strip()
+            except Exception:
+                odds_key = ""
+            rows = __import__('data_edge').games_for_date(date.today().isoformat(), odds_key)
             st.success(f'Schedule provider returned {len(rows)} game(s).')
         except ProviderError as exc:
             st.error(f'Schedule unavailable ({exc.category}): {exc}')

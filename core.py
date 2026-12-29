@@ -137,7 +137,8 @@ def normalize_nba_game(row):
             "home_team_abbreviation":home_abbr, "away_team_abbreviation":away_abbr,
             "home_score":home.get("score", row.get("home_score")),
             "away_score":away.get("score", row.get("away_score")),
-            "venue":row.get("venue"), "bookmakers":[], "schedule_status":str(status),
+            "venue":row.get("venue"), "bookmakers":row.get("bookmakers") or [],
+            "odds_api_event_id":row.get("odds_api_event_id"), "schedule_status":str(status),
             "schedule_state":row.get("status_state") or row.get("gameStatus"),
             "schedule_completed":row.get("status_completed"),
             "schedule_source":row.get("schedule_source") or row.get("source") or ("NBA.com ScoreboardV3" if row.get("gameId") else "Schedule provider")}

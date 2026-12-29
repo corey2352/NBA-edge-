@@ -4,7 +4,9 @@
 
 - Replaced NBA.com-first schedule retrieval with ESPN public scoreboard as primary provider.
 - Added ESPN date parameter, schema validation, normalization and ESPN game IDs, abbreviations, tipoff, status, score and venue fields.
-- Retained NBA.com ScoreboardV3 as a secondary schedule fallback; it is not called after a valid ESPN response.
+- Added The Odds API current events/markets as an independent schedule fallback and spread/total enrichment source; NBA.com ScoreboardV3 remains the last schedule fallback.
+- Matched ESPN game IDs to distinct Odds API event IDs so player-prop requests do not incorrectly send ESPN IDs to The Odds API.
+- Changed aggregate schedule errors to retain and display the ESPN, Odds API (if configured) and NBA.com failure reasons instead of masking ESPN's failure with only the NBA.com message.
 - Added finite ESPN request timeout, no automatic retry loop, five-minute schedule cache and safe provider diagnostics.
 - Kept schedule loading manual after login; login/app shell does not wait for remote data.
 - Removed fixed bottom navigation and CSS hiding of the sidebar. Added native Streamlit sidebar navigation for all eight existing sections; native Streamlit hamburger is top-left.
@@ -34,7 +36,7 @@
 ## Test results
 
 - `python -m py_compile *.py`: passed.
-- `pytest -q`: 37 passed.
+- `pytest -q`: 43 passed.
 - Streamlit server smoke test: not run; the `streamlit` executable is not installed in the execution runtime.
 - Live provider integration: not run successfully; DNS/network restriction prevented reaching ESPN, and NBA.com was not verified.
 - Browser/iPhone viewport and real sidebar interaction: not tested.
@@ -42,8 +44,9 @@
 
 ## Remaining limitations
 
-- There is no verified third schedule provider between ESPN and NBA.com. The app uses the two providers whose integrations are in the project; it does not add an unverified endpoint as a claimed fallback.
-- Roster and historical stats still rely on NBA.com. If Cloud blocks those endpoints, schedule will still work but player projection views may show roster/stat errors.
+- The Odds API only returns events currently listed by bookmakers; it is not a full historical schedule provider and an empty result is not proof of no game.
+- Roster and historical stats still rely on NBA.com. If Cloud blocks those endpoints, schedule and sportsbook markets may work while player projection views still show roster/stat errors. ESPN's public athlete gamelog endpoint is a candidate for the next historical-stat fallback, but it has not yet been implemented or schema-verified in this project.
+- The Odds API historical odds endpoints are paid-plan features; they are distinct from historical player game logs. Historical player performance data must come from a box-score/gamelog source.
 - Automated injury/news, advanced opportunity metrics, live game box scores, full league-wide DvP and backtesting remain outstanding.
 - Mobile layout needs a real iPhone Safari check after deployment.
 

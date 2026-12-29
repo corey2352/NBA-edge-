@@ -7,7 +7,7 @@ NBA Edge is the existing mobile-first Streamlit NBA analytics application. This 
 - Streamlit Cloud main file: `app.py`
 - Python dependencies: `requirements.txt`
 - Required secret when the password gate is enabled: `APP_PASSWORD`
-- Optional `ODDS_API_KEY`: sportsbook spreads/totals/props; not required for schedules
+- Optional but strongly recommended `ODDS_API_KEY`: current NBA events, spreads/totals and player props; used as a schedule fallback if ESPN fails
 - Optional `ANTHROPIC_API_KEY`: slip screenshot OCR
 - `BDL_API_KEY` is not read or required
 
@@ -15,18 +15,19 @@ NBA Edge is the existing mobile-first Streamlit NBA analytics application. This 
 
 `data_edge.py` now uses the following bounded, cached provider order for a selected date:
 
-1. ESPN public scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=YYYYMMDD`
-2. NBA.com ScoreboardV3 fallback: `https://stats.nba.com/stats/scoreboardv3?GameDate=YYYY-MM-DD&LeagueID=00`
+1. ESPN public scoreboard: `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=YYYYMMDD&limit=500`
+2. The Odds API current NBA odds/events: `https://api.the-odds-api.com/v4/sports/basketball_nba/odds?regions=us&markets=spreads,totals`
+3. NBA.com ScoreboardV3 fallback: `https://stats.nba.com/stats/scoreboardv3?GameDate=YYYY-MM-DD&LeagueID=00`
 
-ESPN game records are normalized to the existing event format with ESPN game ID, home/away full names and abbreviations, UTC tipoff, status, scores and venue when present. A legitimate empty ESPN `events` list is treated as an empty slate, not as provider failure. NBA.com is not called after a valid ESPN response. If both providers fail, the user sees a provider error and can manually retry.
+ESPN game records are normalized to the existing event format with ESPN game ID, home/away names and abbreviations, UTC tipoff, status, scores and venue when present. When `ODDS_API_KEY` is configured, The Odds API is queried independently for current bookmaker-listed events and spread/total markets. Markets are joined to ESPN games by normalized home/away names; the ESPN game ID remains the schedule ID and the distinct Odds API event ID is stored for player-prop requests. If ESPN fails or returns an empty slate, current bookmaker-listed Odds API events can provide a fallback schedule. NBA.com remains the last fallback. An Odds API empty result is not treated as proof that there are no games, because that provider only returns events currently listed by bookmakers.
 
-Schedule results are cached for five minutes. Network calls have finite connect/read timeouts and no retry loop. The authenticated app shell does not call a schedule, roster, stats or odds provider automatically. The user explicitly loads the selected date.
+If all providers fail, the error includes the ESPN, Odds API (when configured) and NBA.com outcomes instead of showing only the final NBA.com failure. Settings diagnostics also show each provider separately. Schedule results are cached for five minutes; Odds API event/market results are cached for two minutes. Network calls have finite connect/read timeouts and no retry loop. The authenticated app shell does not call external providers automatically; the user explicitly loads the selected date.
 
 ## Player / roster data coverage
 
 - Team directory: static NBA team IDs, full names and abbreviations (30 teams).
 - Roster: NBA.com `CommonTeamRoster`, cached one hour.
-- Historical player game logs: NBA.com `PlayerGameLogs`, cached six hours; filtered locally to the selected roster.
+- Historical player game logs: NBA.com `PlayerGameLogs`, cached six hours; filtered locally to the selected roster. This remains the current historical player-stat provider and is still vulnerable to NBA.com cloud-host blocking; ESPN player-gamelog fallback is not yet implemented in this project.
 - Box-score fields parsed: minutes, points, rebounds, assists, steals, blocks, turnovers, FGM/FGA, 3PM/3PA, FTM/FTA and shooting percentages when present.
 - Advanced opportunity fields (usage rate, rebound chances, potential assists, touches, drives and assist opportunities), automated injury/news ingestion and confirmed starting status are not currently provided. They are not substituted with averages or fabricated zeros; the UI notes these limitations.
 - NBA.com roster and historical-stat requests remain independent from schedule loading. Their failures are caught in the player view and do not block the app shell or schedule.
@@ -51,7 +52,7 @@ python -m py_compile app.py core.py data_edge.py edge_ui.py engine.py props.py s
 pytest -q
 ```
 
-The test suite includes mocked ESPN event normalization, date parameter construction, ESPN timeout handling, ESPN-first behavior, NBA.com fallback and total-provider failure. Passing mocked tests verifies local parsing and fallback logic only.
+The test suite includes mocked ESPN event normalization, date parameter construction, ESPN timeout handling, ESPN-first behavior, Odds API market parsing/joining and fallback schedule behavior, NBA.com fallback and aggregate provider failure diagnostics. Passing mocked tests verifies local parsing and fallback logic only.
 
 Live endpoint checks and Streamlit Cloud/browser/mobile tests were not possible in the repair environment: outbound DNS resolution failed for ESPN and the `streamlit` executable was not installed in the runtime. The actual ESPN/NBA.com response from the deployed Cloud host therefore remains unverified. The hamburger interaction is Streamlit's native sidebar, but iPhone Safari viewport testing remains outstanding.
 

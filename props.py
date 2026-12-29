@@ -23,8 +23,8 @@ def fetch_props(key, event_id, market):
 
 def render(events, today):
     st.title("Players")
-    games = {f"{e['away_team']} at {e['home_team']}": e["id"]
-             for e in events if parse_games([e], today)}
+    games = {f"{e['away_team']} at {e['home_team']}": e["odds_api_event_id"]
+             for e in events if e.get("odds_api_event_id") and parse_games([e], today)}
     if not games:
         st.info("No games listed for today.")
         return
