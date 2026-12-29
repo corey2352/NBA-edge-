@@ -44,14 +44,32 @@ STATS = {"PTS": ("pts",), "REB": ("reb",), "AST": ("ast",), "PRA": ("pts", "reb"
          "PR": ("pts", "reb"), "PA": ("pts", "ast"), "RA": ("reb", "ast")}
 
 
+def minutes(game):
+    return int(str(game.get("min") or "0").split(":")[0] or 0)
+
+
+def project(played, stat):
+    """Expected minutes (recent games count more) times per-minute rate."""
+    mins = [minutes(g) for g in played]
+    expected = 0.6 * sum(mins[:5]) / len(mins[:5]) + 0.4 * sum(mins[:15]) / len(mins[:15])
+    rate = sum(g[k] for g in played[:20] for k in STATS[stat]) / sum(mins[:20])
+    return expected * rate, expected
+
+
+def hit_rate(values, line):
+    """Over percentage, ignoring pushes."""
+    decided = [v for v in values if v != line]
+    return round(100 * sum(v > line for v in decided) / len(decided)) if decided else None
+
+
 def check_leg(logs, stat, line, side):
     """logs: box-score rows, newest first. Returns (projection, chance %, color, games)."""
-    values = [sum(g[k] for k in STATS[stat]) for g in logs
-              if str(g.get("min") or "0").strip("0:")]  # drop games not played
+    played = [g for g in logs if minutes(g) > 0]
+    values = [sum(g[k] for k in STATS[stat]) for g in played]
     if len(values) < 10:
         return None, None, "gray", len(values)
     recent = values[:10]
-    projection = 0.6 * sum(recent) / 10 + 0.4 * sum(values) / len(values)
+    projection = project(played, stat)[0]
     over = sum(v > line for v in values) + sum(v > line for v in recent)
     under = sum(v < line for v in values) + sum(v < line for v in recent)
     wins = over if side == "over" else under

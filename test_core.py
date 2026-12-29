@@ -1,6 +1,6 @@
 from datetime import date
 
-from core import check_leg, implied_totals, parse_games, parse_props
+from core import check_leg, hit_rate, implied_totals, parse_games, parse_props, project
 
 
 def test_home_favorite():
@@ -36,3 +36,10 @@ def test_parse_props_takes_median_over_line():
     books = [{"markets": [{"key": "player_points", "outcomes": [
         {"name": "Over", "description": "P", "point": x}]}]} for x in (20.5, 22.5)]
     assert parse_props({"bookmakers": books}, "player_points") == {"P": 21.5}
+
+
+def test_projection_and_hit_rate():
+    logs = [{"pts": 15, "reb": 0, "ast": 0, "min": "30:00"}] * 10
+    assert project(logs, "PTS") == (15, 30)
+    assert hit_rate([10, 20, 15], 15) == 50
+    assert hit_rate([15], 15) is None
