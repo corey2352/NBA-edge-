@@ -4,6 +4,7 @@ import streamlit as st
 
 from core import STATS, check_leg, hit_rate, minutes, parse_games, parse_props, project
 from slip import api, game_logs, plain
+from data_edge import ProviderError
 
 MARKETS = {"PTS": "player_points", "REB": "player_rebounds", "AST": "player_assists",
            "PRA": "player_points_rebounds_assists", "PR": "player_points_rebounds",
@@ -27,9 +28,9 @@ def render(events, today):
     if not games:
         st.info("No games listed for today.")
         return
-    game = st.selectbox("Game", list(games))
-    stat = st.radio("Stat", list(MARKETS), horizontal=True)
-    if not st.toggle("Load player lines (uses odds credits)"):
+    game = st.selectbox("Game", list(games), key="props_game_select")
+    stat = st.radio("Stat", list(MARKETS), horizontal=True, key="props_market_radio")
+    if not st.toggle("Load player lines (uses odds credits)", key="props_load_lines_toggle"):
         return
     try:
         event = fetch_props(st.secrets["ODDS_API_KEY"], games[game], MARKETS[stat])
@@ -41,7 +42,7 @@ def render(events, today):
         st.info("No lines posted for this stat yet.")
         return
     pick = st.selectbox("Tap a player", list(lines), index=None,
-                        format_func=lambda p: f"{p}  |  {lines[p]} {stat}")
+                        format_func=lambda p: f"{p}  |  {lines[p]} {stat}", key="props_player_select")
     if pick:
         detail(pick, lines[pick], stat, game, today)
 
@@ -65,7 +66,7 @@ def detail(player, posted, stat, game, today):
         current = game_logs(player, season)
         previous = game_logs(player, season - 1) if current else None
         names = team_names()
-    except (requests.RequestException, ValueError, IndexError):
+    except (requests.RequestException, ProviderError, ValueError, IndexError):
         st.error("Couldn't load stats. Check your stats plan, wait a minute and retry.")
         return
     played = [g for g in current or [] if minutes(g) > 0]
@@ -76,7 +77,7 @@ def detail(player, posted, stat, game, today):
     def value(g):
         return sum(g[k] for k in STATS[stat])
 
-    line = st.number_input("Line", value=float(posted), step=1.0, key=f"{player}{stat}")
+    line = st.number_input("Line", value=float(posted), step=1.0, key=f"props_line_{plain(player)}_{stat}")
     projection, chance, color, _ = check_leg(played, stat, line, "over")
     a, b = st.columns(2)
     a.metric("Model projection", f"{project(played, stat)[0]:.1f}",

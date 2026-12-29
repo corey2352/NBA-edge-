@@ -45,7 +45,17 @@ STATS = {"PTS": ("pts",), "REB": ("reb",), "AST": ("ast",), "PRA": ("pts", "reb"
 
 
 def minutes(game):
-    return int(str(game.get("min") or "0").split(":")[0] or 0)
+    """Parse provider minute strings without discarding seconds (e.g. 34:30)."""
+    raw = str(game.get("min") or "0").strip()
+    if not raw or raw in ("-", "DNP"):
+        return 0.0
+    try:
+        if ":" in raw:
+            whole, seconds = raw.split(":", 1)
+            return max(0.0, float(whole) + float(seconds) / 60.0)
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def project(played, stat):

@@ -1,8 +1,13 @@
-"""NBA Edge scenario model. Heuristic estimates, not calibrated betting probabilities."""
+"""NBA Edge projection engine. Rate-based estimates with explicit heuristic scenario labels."""
 from core import STATS, minutes
+from statistics import stdev
+import math
+
+BASE_STATS = ('PTS', 'REB', 'AST')
+POSITIONS = ('PG', 'SG', 'SF', 'PF', 'C')
 
 
-def average(xs, default=0):
+def average(xs, default=0.0):
     return sum(xs) / len(xs) if xs else default
 
 
@@ -12,108 +17,231 @@ def value(row, stat):
 
 def position(p):
     s = str(p.get('position') or '').upper().replace(' ', '')
-    for x in ('PG','SG','SF','PF','C'):
+    for x in POSITIONS:
         if x in s:
             return x
     return 'UNK'
 
 
+def _per_minute(rows, key):
+    total_minutes = sum(minutes(g) for g in rows)
+    return sum(float(g.get(key) or 0) for g in rows) / total_minutes if total_minutes else 0.0
+
+
 def baseline(logs):
+    """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
+
+    Weights are configurable defaults, not historically optimized: season 45%,
+    last 10 25%, last 5 20%, last 3 10%. Recent windows intentionally overlap.
+    """
     played = [g for g in logs if minutes(g) > 0]
-    recent = played[:15]
-    if not recent:
-        return {'minutes': 0, 'rates': {s: 0 for s in ('PTS','REB','AST')}, 'n': 0, 'fga': 0, 'fg3a': 0, 'fta': 0}
-    m = average([minutes(g) for g in recent[:5]]) * .6 + average([minutes(g) for g in recent]) * .4
-    total = sum(minutes(g) for g in recent)
-    rates = {s: sum(value(g,s) for g in recent)/total for s in ('PTS','REB','AST')}
-    def per(k): return sum(float(g.get(k) or 0) for g in recent)/total
-    return {'minutes': m, 'rates': rates, 'n': len(recent), 'fga': per('fga'), 'fg3a': per('fg3a'), 'fta': per('fta')}
+    if not played:
+        return {'minutes': 0.0, 'rates': {s: 0.0 for s in BASE_STATS}, 'n': 0,
+                'fga': 0.0, 'fg3a': 0.0, 'fta': 0.0, 'two_pa': 0.0,
+                'fg_pct': None, 'fg2_pct': None, 'fg3_pct': None, 'ft_pct': None,
+                'cold_factor': 0.0, 'hot_factor': 0.0,
+                'splits': {'Last 3': [], 'Last 5': [], 'Last 10': [], 'Last 15': [], 'Season': []}}
+
+    windows = [(played, .45), (played[:10], .25), (played[:5], .20), (played[:3], .10)]
+    available_weight = sum(w for rows, w in windows if rows)
+    def weighted(fn):
+        return sum(w * fn(rows) for rows, w in windows if rows) / available_weight
+    def avg_minutes(rows):
+        return average([minutes(g) for g in rows]) if rows else 0.0
+    def rate(rows, key):
+        total_mins = sum(minutes(g) for g in rows)
+        return sum(float(g.get(key) or 0) for g in rows) / total_mins if total_mins else 0.0
+    expected_minutes = weighted(avg_minutes)
+    rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
+    fga_rate = weighted(lambda rows: rate(rows, 'fga'))
+    fg3a_rate = weighted(lambda rows: rate(rows, 'fg3a'))
+    fta_rate = weighted(lambda rows: rate(rows, 'fta'))
+    fgm = sum(float(g.get('fgm') or 0) for g in played)
+    fg3m = sum(float(g.get('fg3m') or 0) for g in played)
+    ftm = sum(float(g.get('ftm') or 0) for g in played)
+    total_fga = sum(float(g.get('fga') or 0) for g in played)
+    total_fg3a = sum(float(g.get('fg3a') or 0) for g in played)
+    total_fta = sum(float(g.get('fta') or 0) for g in played)
+    two_pa = max(0.0, fga_rate * expected_minutes - fg3a_rate * expected_minutes)
+    two_attempts = max(0.0, total_fga - total_fg3a)
+    fg2_made = max(0.0, fgm - fg3m)
+    fg2_pct = fg2_made / two_attempts if two_attempts else None
+    fg_pct = fgm / total_fga if total_fga else None
+    fg3_pct = fg3m / total_fg3a if total_fg3a else None
+    ft_pct = ftm / total_fta if total_fta else None
+
+    # Player-specific observed scoring-efficiency variability. No fabricated
+    # cold/hot adjustment is applied if the sample cannot estimate variability.
+    efficiencies = []
+    for g in played:
+        attempts = float(g.get('fga') or 0) + .44 * float(g.get('fta') or 0)
+        if attempts > 0:
+            efficiencies.append(float(g.get('pts') or 0) / attempts)
+    if len(efficiencies) >= 5 and average(efficiencies) > 0:
+        cv = stdev(efficiencies) / average(efficiencies)
+        cold_factor = min(.20, max(0.0, .5 * cv))
+        hot_factor = min(.15, max(0.0, .35 * cv))
+    else:
+        cold_factor = hot_factor = 0.0
+
+    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played),
+            'fga': fga_rate * expected_minutes, 'fg3a': fg3a_rate * expected_minutes,
+            'fta': fta_rate * expected_minutes, 'two_pa': two_pa,
+            'fg_pct': fg_pct, 'fg2_pct': fg2_pct, 'fg3_pct': fg3_pct, 'ft_pct': ft_pct,
+            'cold_factor': cold_factor, 'hot_factor': hot_factor,
+            'splits': {'Last 3': played[:3], 'Last 5': played[:5], 'Last 10': played[:10],
+                       'Last 15': played[:15], 'Season': played}}
+
+
+def market_probability(logs, stat, line, projection=None, min_sample=5):
+    """Normal approximation using the player's historical market variance.
+
+    Combined-market variance is calculated from each game's combined result,
+    preserving observed PTS/REB/AST covariance. Probabilities are uncalibrated.
+    """
+    if line is None:
+        return None
+    keys = STATS[stat]
+    values = [value(g, stat) for g in logs if minutes(g) > 0 and all(g.get(k) is not None for k in keys)]
+    if len(values) < min_sample:
+        return None
+    mean = average(values)
+    variance = sum((x - mean) ** 2 for x in values) / max(1, len(values) - 1)
+    sd = math.sqrt(variance)
+    if sd <= 1e-9:
+        over = 1.0 if (projection if projection is not None else mean) > line else 0.0
+    else:
+        z = (line - (projection if projection is not None else mean)) / sd
+        over = .5 * (1 - math.erf(z / math.sqrt(2)))
+    over = min(1.0, max(0.0, over))
+    return {'over': over, 'under': 1.0 - over, 'sd': sd, 'n': len(values),
+            'method': 'Normal approximation using historical game-level variance; not calibrated'}
 
 
 def defensive_profile(opponent_logs, league_logs, min_sample=5):
-    """Raw per-game allowances by listed position; no pace adjustment or matchup tracking."""
+    """Position allowances compared to the provided reference sample; caller must label its coverage."""
     out = {}
-    for pos in ('PG','SG','SF','PF','C','UNK'):
-        opp = opponent_logs.get(pos, [])
-        league = league_logs.get(pos, [])
-        if len(opp) < min_sample or not league:
+    for pos in (*POSITIONS, 'UNK'):
+        opp, league = opponent_logs.get(pos, []), league_logs.get(pos, [])
+        if len(opp) < min_sample or len(league) < min_sample:
             continue
         row = {}
         for s in STATS:
-            a = average([value(g,s) for g in opp]); l = average([value(g,s) for g in league])
-            # Shrink recent allowance toward league mean; cap applied effect, not displayed raw difference.
-            shrunk = (len(opp)*a + 15*l)/(len(opp)+15)
-            row[s] = {'allowed':a, 'league':l, 'difference':a-l, 'pct':100*(a-l)/l if l else 0, 'factor':max(-.08,min(.08,(shrunk/l-1)*.5)) if l else 0, 'n':len(opp)}
+            a = average([value(g, s) for g in opp]); l = average([value(g, s) for g in league])
+            shrunk = (len(opp) * a + 15 * l) / (len(opp) + 15)
+            pct = 100 * (a - l) / l if l else None
+            row[s] = {'allowed': a, 'league': l, 'difference': a-l, 'pct': pct,
+                      'factor': max(-.08, min(.08, (shrunk/l-1)*.5)) if l else 0.0,
+                      'n': len(opp), 'league_n': len(league)}
         out[pos] = row
     return out
 
 
-def allocate(raw, target):
-    """Proportional team minute budget with 48-minute player cap."""
-    result = {k: 0.0 for k in raw}; remaining = min(target,48*len(raw)); active = {k:max(0,v) for k,v in raw.items()}
-    while active and remaining > 1e-8:
+def allocate(raw, target, caps=None):
+    """Allocate a team minute budget proportionally, respecting per-player caps."""
+    caps = caps or {}
+    result = {k: 0.0 for k in raw}
+    active = {k: max(0.0, min(float(v), float(caps.get(k, 48)))) for k, v in raw.items() if v > 0}
+    remaining = min(max(0.0, float(target)), sum(min(48.0, float(caps.get(k, 48))) for k in active))
+    while active and remaining > 1e-7:
         total = sum(active.values())
-        weights = {k:(v/total if total else 1/len(active)) for k,v in active.items()}
-        proposed = {k:remaining*w for k,w in weights.items()}
-        capped = [k for k,v in proposed.items() if v >= 48]
+        weights = {k: (v / total if total else 1 / len(active)) for k, v in active.items()}
+        proposed = {k: remaining * w for k, w in weights.items()}
+        capped = [k for k, v in proposed.items() if v >= min(48.0, float(caps.get(k, 48))) - result[k]]
         if not capped:
-            for k,v in proposed.items(): result[k] += v
+            for k, v in proposed.items(): result[k] += v
             break
         for k in capped:
-            result[k] = 48; remaining -= 48; del active[k]
+            cap = min(48.0, float(caps.get(k, 48)))
+            add = max(0.0, cap - result[k]); result[k] += add; remaining -= add; active.pop(k, None)
+        if not capped: break
     return result
 
 
+def _combos(stats):
+    return {s: sum(stats[k.upper()] for k in keys) for s, keys in STATS.items()}
+
+
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None):
-    statuses = statuses or {}; restrictions = restrictions or {}; defense = defense or {}
-    bases = {p['id']:baseline(logs.get(p['id'],[])) for p in players}
-    active = [p for p in players if statuses.get(p['id'],'active') != 'out']
-    raw = {p['id']:min(restrictions.get(p['id'],48),bases[p['id']]['minutes']) for p in active if bases[p['id']]['minutes'] > 0}
-    normal = allocate(raw,240)
-    # Restrictions are hard caps: allocate remaining budget among uncapped players.
-    for _ in range(10):
-        excess = 0
-        for k in normal:
-            cap = min(48,restrictions.get(k,48))
-            if normal[k] > cap:
-                excess += normal[k]-cap; normal[k]=cap
-        eligible = [k for k in normal if normal[k] < min(48,restrictions.get(k,48))]
-        if not excess or not eligible: break
-        for k in eligible: normal[k] += min(excess/len(eligible), min(48,restrictions.get(k,48))-normal[k])
-    # Historical minutes rank is a proxy, not a confirmed lineup.
-    rank = sorted(active,key=lambda p:bases[p['id']]['minutes'],reverse=True)
+    """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
+    statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
+    bases = {p['id']: baseline(logs.get(p['id'], [])) for p in players}
+    active = [p for p in players if statuses.get(p['id'], 'active') != 'out']
+    raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
+    caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}
+    normal = allocate(raw, 240, caps)
+    rank = sorted(active, key=lambda p: bases[p['id']]['minutes'], reverse=True)
     starters = {p['id'] for p in rank[:5] if bases[p['id']]['n']}
-    risk = min(.45,max(.08,.08+max(0,abs(spread or 0)-3)*.025)) if spread is not None else None
-    blow_raw = {k:max(0,m-(5 if k in starters else -3)) for k,m in normal.items()}
-    blow = allocate(blow_raw,sum(normal.values()))
-    # Missing-player opportunity pool; only historically observed rates, no synthetic replacement stats.
     missing = [p['id'] for p in players if statuses.get(p['id']) == 'out']
-    pool = {s:sum(bases[k]['rates'][s]*bases[k]['minutes'] for k in missing)*.55 for s in ('PTS','REB','AST')}
+    missing_pool = {s: sum(bases[k]['rates'][s] * bases[k]['minutes'] for k in missing) * .35 for s in BASE_STATS}
+    # Distribute only a conservative share, weighted by each active player's historical role/minutes.
+    denom = sum(bases[k]['minutes'] for k in normal) or 1
+    blow_raw = {k: max(0.0, m - (5.0 if k in starters else -2.0)) for k, m in normal.items()}
+    blow = allocate(blow_raw, sum(normal.values()), caps)
+    risk = min(.45, max(.08, .08 + max(0, abs(spread or 0)-3)*.025)) if spread is not None else None
     result = []
     for p in players:
-        k=p['id']; b=bases[k]; m=normal.get(k,0); bm=blow.get(k,0); pos=position(p)
-        share = (b['minutes']/sum(bases[j]['minutes'] for j in normal)) if normal and sum(bases[j]['minutes'] for j in normal) else 0
-        stats={}; scenarios={}; adjustments={}
-        for s in ('PTS','REB','AST'):
-            base=b['rates'][s]*b['minutes']; minute_effect=b['rates'][s]*(m-b['minutes']); injury=pool[s]*share if k in normal else 0
-            d=defense.get(pos,{}).get(s,{}).get('factor',0); defensive=(base+minute_effect+injury)*d
-            # Small environment effect centered at 230; not a market prediction.
-            env=(base+minute_effect+injury+defensive)*max(-.06,min(.06,((total or 230)-230)/300))
-            final=max(0,base+minute_effect+injury+defensive+env) if k in normal else 0
-            cold=final*.82 if s=='PTS' else final
-            blowval=final*bm/m if m else 0
-            stats[s]=final; scenarios[s]={'cold':cold,'blowout':blowval,'combined':blowval*.82 if s=='PTS' else blowval}; adjustments[s]={'baseline':base,'minutes':minute_effect,'injury_proxy':injury,'defense':defensive,'environment':env}
-        def combos(d): return {s:sum(d[x.upper()] for x in keys) for s,keys in STATS.items()}
-        result.append({'player':p,'base':b,'position':pos,'starter':k in starters,'status':statuses.get(k,'active'),'minutes':m,'blow_minutes':bm,'stats':combos(stats),'scenarios':{mode:combos({s:scenarios[s][mode] for s in stats}) for mode in ('cold','blowout','combined')},'adjustments':adjustments,'defense':defense.get(pos,{}),'risk':risk})
+        k, b = p['id'], bases[p['id']]
+        m, bm = normal.get(k, 0.0), blow.get(k, 0.0)
+        pos = position(p)
+        stats, adjustments, scenario_raw = {}, {}, {}
+        for s in BASE_STATS:
+            base = b['rates'][s] * b['minutes']
+            minute_effect = b['rates'][s] * (m - b['minutes'])
+            injury = missing_pool[s] * (b['minutes'] / denom) if m > 0 else 0.0
+            d = defense.get(pos, {}).get(s, {}).get('factor', 0.0)
+            defensive = (base + minute_effect + injury) * d
+            env_factor = max(-.04, min(.04, ((total or 230) - 230) / 450))
+            environment = (base + minute_effect + injury + defensive) * env_factor
+            final = max(0.0, base + minute_effect + injury + defensive + environment) if m else 0.0
+            blow_value = final * (bm / m) if m else 0.0
+            stats[s] = final
+            adjustments[s] = {'baseline': base, 'minutes': minute_effect, 'injury_proxy': injury,
+                              'defense': defensive, 'environment': environment}
+            cold_pts = final * (1 - b['cold_factor']) if s == 'PTS' else final
+            hot_pts = final * (1 + b['hot_factor']) if s == 'PTS' else final
+            scenario_raw[s] = {'normal': final, 'cold': cold_pts, 'hot': hot_pts,
+                               'blowout': blow_value,
+                               'combined': (blow_value * (1 - b['cold_factor']) if s == 'PTS' else blow_value),
+                               'injury_cold': cold_pts, 'injury_blowout': blow_value}
+        # Preserve opportunity: cold scenario changes efficiency/points only, not minutes or other stats.
+        scenarios = {mode: _combos({s: scenario_raw[s][mode] for s in BASE_STATS}) for mode in scenario_raw['PTS']}
+        # Explicit scenario names keep the scenario contract clear; aliases share the same
+        # calculated values until a provider-backed injury/return model is available.
+        scenarios['injury_adjusted'] = dict(scenarios['normal'])
+        scenarios['cold_plus_blowout'] = dict(scenarios['combined'])
+        scenarios['hot'] = _combos({s: scenario_raw[s]['hot'] for s in BASE_STATS})
+        scenarios['injury_adjusted_cold'] = dict(scenarios['injury_cold'])
+        scenarios['injury_adjusted_blowout'] = dict(scenarios['injury_blowout'])
+        scenarios['fully_combined'] = dict(scenarios['combined'])
+        # Scenario values remain mathematically consistent for all seven combinations.
+        final_stats = _combos(stats)
+        result.append({'player': p, 'base': b, 'position': pos, 'starter': k in starters,
+                       'status': statuses.get(k, 'active'), 'minutes': m, 'blow_minutes': bm,
+                       'stats': final_stats, 'scenarios': scenarios, 'adjustments': adjustments,
+                       'defense': defense.get(pos, {}), 'risk': risk,
+                       'data_label': 'Historical rate + heuristic adjustments' if b['n'] else 'No historical logs'})
+    return result
+
+
+def game_favors_detail(rows):
+    if not rows or not any(r['base']['n'] for r in rows):
+        return {'starters': 'Insufficient data', 'bench': 'Insufficient data', 'reason': 'No usable player logs'}
+    result = {}
+    for starter in (True, False):
+        group = [r for r in rows if r['starter'] == starter and r['minutes'] > 0 and r['base']['n']]
+        if not group:
+            label, delta = 'Insufficient data', None
+        else:
+            deltas = [sum(r['stats'][s] - r['adjustments'][s]['baseline'] for s in BASE_STATS) for r in group]
+            delta = average(deltas)
+            label = 'Overs environment' if delta > 1 else 'Unders environment' if delta < -1 else 'Mixed / neutral'
+        result['starters' if starter else 'bench'] = label
+        result['starters_delta' if starter else 'bench_delta'] = delta
+    result['reason'] = 'Based on modeled production change versus player historical baselines; not a sportsbook-line recommendation.'
     return result
 
 
 def game_favors(rows):
-    if not rows or not any(r['base']['n'] for r in rows): return 'Insufficient projection data'
-    labels=[]
-    for starter in (True,False):
-        group=[r for r in rows if r['starter']==starter and r['minutes']>0]
-        changes=[r['stats']['PTS']+r['stats']['REB']+r['stats']['AST']-sum(r['adjustments'][s]['baseline'] for s in ('PTS','REB','AST')) for r in group]
-        delta=average(changes)
-        labels.append(('Starters' if starter else 'Bench')+(': production up' if delta>1 else ': production down' if delta< -1 else ': mixed / neutral'))
-    return ' · '.join(labels)
+    detail = game_favors_detail(rows)
+    return f"Starters: {detail['starters']} · Bench: {detail['bench']}"

@@ -43,3 +43,9 @@ def test_projection_and_hit_rate():
     assert project(logs, "PTS") == (15, 30)
     assert hit_rate([10, 20, 15], 15) == 50
     assert hit_rate([15], 15) is None
+
+
+def test_minutes_preserves_seconds():
+    from core import minutes
+    assert abs(minutes({'min':'34:30'})-34.5)<1e-9
+    assert minutes({'min':'DNP'}) == 0

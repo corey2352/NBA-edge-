@@ -6,6 +6,7 @@ import requests
 import streamlit as st
 
 from core import STATS, check_leg
+from data_edge import pages, ProviderError
 
 PROMPT = """Read this betting slip. Return only a JSON array, one object per NBA player leg:
 {"player": full name, "stat": one of PTS REB AST PRA PR PA RA, "line": number, "side": "over" or "under"}
@@ -33,10 +34,8 @@ def plain(name):
 
 
 def api(path, **params):
-    r = requests.get(f"https://api.balldontlie.io/v1/{path}", params=params,
-                     headers={"Authorization": st.secrets["BDL_API_KEY"]}, timeout=20)
-    r.raise_for_status()
-    return r.json()["data"]
+    """Compatibility wrapper routed through the shared authenticated BDL client."""
+    return pages(path, **params)
 
 
 @st.cache_data(ttl=1800)
@@ -53,7 +52,7 @@ def render(today):
     st.title("Slip checker")
     image = None
     if "ANTHROPIC_API_KEY" in st.secrets:
-        image = st.file_uploader("Upload a slip screenshot", type=["png", "jpg", "jpeg"])
+        image = st.file_uploader("Upload a slip screenshot", type=["png", "jpg", "jpeg"], key="slip_image_upload")
     try:
         if image and st.session_state.get("slip_id") != image.file_id:
             with st.spinner("Reading your slip"):
@@ -62,8 +61,8 @@ def render(today):
         if "legs" not in st.session_state:
             st.session_state.legs = [{"player": "", "stat": "PTS", "line": 0.0, "side": "over"}]
         st.caption("Type or fix your picks (stat: PTS, REB, AST, PRA, PR, PA, RA), then check.")
-        legs = st.data_editor(st.session_state.legs, hide_index=True, num_rows="dynamic")
-        if not st.button("Check slip", type="primary"):
+        legs = st.data_editor(st.session_state.legs, hide_index=True, num_rows="dynamic", key="slip_legs_editor")
+        if not st.button("Check slip", type="primary", key="slip_check_button"):
             return
         season = today.year if today.month >= 10 else today.year - 1
         results = []
@@ -79,7 +78,7 @@ def render(today):
     except KeyError as err:
         st.error(f"Missing secret or field: {err}")
         return
-    except (requests.RequestException, ValueError, TypeError, IndexError):
+    except (requests.RequestException, ProviderError, ValueError, TypeError, IndexError):
         st.error("Couldn't finish the check. Try a clearer screenshot, or wait a minute and retry.")
         return
     for leg, stat, side, (projection, chance, color, n) in sorted(results, key=lambda r: -(r[3][1] or 0)):
