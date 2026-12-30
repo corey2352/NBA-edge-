@@ -14,7 +14,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v35"
+VERSION = "v37"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -887,11 +887,38 @@ def _defense_card(ctx, r, team_id, opponent_code):
         return
     tiles = ''
     for stat, (allowed, rank) in found.items():
-        label, color = ('Bad for over', RED) if rank <= 10 else ('Good for over', GREEN) if rank >= 21 else ('Neutral', AMBER)
+        label, color = (('Bad for over', RED), ('Neutral', AMBER), ('Good for over', GREEN))[model.matchup(rank) + 1]
+        move = 100 * ((r.get('defense_factors') or {}).get(stat, 1) - 1)
+        effect = 'No change' if abs(move) < .05 else f'Defense {move:+.1f}%'
         tiles += (f'<div class="tile" style="border:2px solid {color}"><small>{stat} allowed</small><br><b style="font-size:1.2rem">{allowed:.1f}</b><br>'
-                  f'<small style="color:{color}"><b>#{rank} · {label}</b></small></div>')
+                  f'<small style="color:{color}"><b>#{rank} · {label}</b></small><br><small>{effect}</small></div>')
     _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b><div class="g3" style="margin-top:6px">{tiles}</div>'
-         '<small>Per game over their last 10. Rank 1 is the toughest, 30 the softest.</small>')
+         '<small>Per game over their last 10. Rank 1 is the toughest, 30 the softest. Yellow leaves the projection alone. '
+         'All matchup changes together are capped at 6%.</small>')
+
+
+def _chance_box(r, stat, line, book):
+    """Over and under chance for whatever line is in the box, next to the book's line when there is one."""
+    if r['status'] in OUT:
+        return
+    projected = player.projection(r, stat)
+    history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
+    odds = model.over_chance(history, projected, line)
+    if odds is None:
+        st.caption('No over chance for this stat.' if projected is None else 'Over chance needs at least 8 games this season.')
+        return
+    over = round(100 * odds[0])
+    standard = ''
+    if book is not None and abs(float(book) - line) > .01:
+        at_book = round(100 * model.over_chance(history, projected, float(book))[0])
+        standard = (f'<br><small>Book line {float(book):g}: {at_book}% over. Your line {line:g}: {over}% over '
+                    f'({over - at_book:+d} points).</small>')
+    tiles = ''.join(f'<div class="tile" style="border:2px solid {GREEN if v >= 58 else RED if v <= 42 else AMBER}"><small>{k} {line:g}</small><br>'
+                    f'<b style="font-size:1.6rem;color:{GREEN if v >= 58 else RED if v <= 42 else AMBER}">{v}%</b></div>'
+                    for k, v in (('Over', over), ('Under', 100 - over)))
+    _box(f'<b>Chance at your line</b> <small>(model projects {projected:.1f})</small>'
+         f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px">{tiles}</div>{standard}'
+         '<br><small>An estimate from how much his games swing, not a proven win rate.</small>')
 
 
 def _why(ctx, r):
@@ -957,7 +984,8 @@ def _player_detail(ctx, r):
         played = {g['game']['id'] for g in ctx['hist'].get(mate['id'], []) if minutes(g) > 0}
         if played:
             mates.append((_name(mate), played))
-    stat, chosen_line, line = player.hit_rates(r, ctx['season'], opponent, codes, lambda s: _book_line(event, _name(p), s), mates[:12])
+    stat, chosen_line, line = player.hit_rates(r, ctx['season'], opponent, codes, lambda s: _book_line(event, _name(p), s), mates[:12],
+                                               chance=lambda s, line_, book: _chance_box(r, s, line_, book))
     projected = player.projection(r, stat)
     st.markdown('#### Projection')
     games = b['splits']['Season']
@@ -1077,7 +1105,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
         table = []
         for group, label in (('G', 'Guards'), ('F', 'Forwards'), ('C', 'Centers')):
             for stat, (allowed, rank) in ranks.get(group, {}).get(opponent, {}).items():
-                grade = '🔴 Tough' if rank <= 10 else '🟢 Weak' if rank >= 21 else '🟡 Average'
+                grade = ('🔴 Tough', '🟡 Neutral', '🟢 Weak')[model.matchup(rank) + 1]
                 table.append({'Vs': label, 'Stat': stat, 'Allowed/game': round(allowed, 1), 'Rank': rank, 'Grade': grade})
         if table:
             st.dataframe(table, hide_index=True, width="stretch")

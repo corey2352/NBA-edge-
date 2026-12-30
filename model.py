@@ -1,4 +1,5 @@
 """Usage, rest, opponent-defense adjustment, confidence and backtest."""
+from math import erf
 from datetime import date
 from statistics import mean, pstdev
 from core import STATS, minutes, name_key
@@ -44,23 +45,43 @@ def rest(games, day):
     return days, max(.92, min(1.08, factor))
 
 
+TOUGH_RANK, SOFT_RANK = 10, 21  # rank 1 allows the least of the 30 teams
+
+
+def matchup(rank):
+    """The one color rule, used by every chart and by the projection: 1 green, 0 yellow, -1 red."""
+    if rank is None:
+        return 0
+    return -1 if rank <= TOUGH_RANK else 1 if rank >= SOFT_RANK else 0
+
+
+def by_color(factor, rank):
+    """Yellow changes nothing, green can only raise, red can only lower."""
+    tier = matchup(rank)
+    return max(1.0, factor) if tier > 0 else min(1.0, factor) if tier < 0 else 1.0
+
+
 def defense_factor(ranks, position, opponent, stat):
-    """Opponent's allowance against the league, half weight, capped at 10%."""
+    """Opponent's allowance against the league, half weight, capped at 6%."""
     letters = str(position).upper()
     group = "C" if letters == "C" else "G" if "G" in letters else "F"
     teams = (ranks or {}).get(group, {})
     if opponent not in teams:
         return 1.0
     average = mean(v[stat][0] for v in teams.values())
-    return max(.9, min(1.1, 1 + .5 * (teams[opponent][stat][0] / average - 1))) if average else 1.0
+    if not average:
+        return 1.0
+    allowed, rank = teams[opponent][stat]
+    return by_color(max(.94, min(1.06, 1 + .5 * (allowed / average - 1))), rank)  # never past the matchup limit
 
 
 def adjust(rows, ranks, opponent, day):
     for r in rows:
+        position = r["player"].get("exact") or r["player"].get("position")
         days, rest_factor = rest(r["base"]["splits"]["Season"], day)
-        factors = {s: rest_factor * defense_factor(ranks, r["player"].get("position"), opponent, s)
+        factors = {s: rest_factor * defense_factor(ranks, position, opponent, s)
                    for s in ("PTS", "REB", "AST")}
-        r["defense_factors"] = {s: defense_factor(ranks, r["player"].get("position"), opponent, s) for s in factors}
+        r["defense_factors"] = {s: defense_factor(ranks, position, opponent, s) for s in factors}
         r["rest_days"], r["pts_adjust"] = days, r["stats"]["PTS"] * (factors["PTS"] - 1)
         for block in [r["stats"], *r["scenarios"].values()]:
             for s in factors:
@@ -406,11 +427,12 @@ def apply_fouls(rows, logs, opp_fta, league_fta):
 
 
 def zone_factor(player_points, opp_zones, league_zones):
-    """Do the zones he scores from match where this defense is soft or tough? 30% weight, capped at 5%."""
+    """Do the zones he scores from match where this defense is soft or tough? 30% weight, capped at 5%.
+    Yellow zones count as neutral."""
     total = sum(player_points.values())
     if total < 30 or not opp_zones:
         return 1.0
-    ratio = sum(points / total * (opp_zones[z][0] / league_zones[z] if league_zones.get(z) else 1)
+    ratio = sum(points / total * (by_color(opp_zones[z][0] / league_zones[z], opp_zones[z][1]) if league_zones.get(z) else 1)
                 for z, points in player_points.items())
     return max(.95, min(1.05, 1 + .3 * (ratio - 1)))
 
@@ -504,7 +526,10 @@ def over_chance(history, projected, line):
     if len(values) < 8 or projected is None:
         return None
     swings = sorted(v - mean(values) for v in values)
-    chance = (sum(projected + s > line for s in swings) + 2) / (len(swings) + 4)
+    # Each game counts as a soft bump rather than a single point, so every step of the line moves the number.
+    deviation = (sum(s * s for s in swings) / len(swings)) ** .5
+    width = max(.6, .4 * deviation)
+    chance = (sum(.5 * (1 + erf((projected + s - line) / (width * 2 ** .5))) for s in swings) + 2) / (len(swings) + 4)
     quarter = len(swings) // 4
     return chance, max(0.0, projected + swings[quarter]), max(0.0, projected + swings[-quarter - 1])
 

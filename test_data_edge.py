@@ -157,13 +157,12 @@ def test_starters_parsed_and_projected():
     assert model.projected_starters(rows, [1, 7]) == [7, 2, 3, 4, 5]
 
 
-def test_zone_is_green_only_when_good_for_the_line():
+def test_zone_color_follows_the_defense_rank():
     from player import zone_color, GOOD, FAIR, BAD, NONE
-    assert zone_color(25, True, 2) == GOOD
-    assert zone_color(25, False, 2) == FAIR
-    assert zone_color(5, True, 2) == BAD
-    assert zone_color(13, True, 2) == FAIR
-    assert zone_color(None, True, 2) == NONE and zone_color(25, True, 0) == NONE
+    assert zone_color(25, 2) == GOOD and zone_color(21, 2) == GOOD
+    assert zone_color(11, 2) == FAIR and zone_color(20, 2) == FAIR
+    assert zone_color(10, 2) == BAD
+    assert zone_color(None, 2) == NONE and zone_color(25, 0) == NONE
 
 
 def test_scoring_types_from_play_descriptions():
@@ -423,3 +422,22 @@ def test_quarter_filter_keeps_only_games_that_match_the_box_score(monkeypatch):
     logs = [{"pts": 10, "game": {"id": "a"}}, {"pts": 12, "game": {"id": "b"}}]
     assert shots.period_values(7, logs, "1H", ["pts"]) == {"a": 6}
     assert shots.period_values(7, logs, "2H", ["pts"]) == {"a": 4}
+
+
+def test_yellow_defense_leaves_projection_alone_green_raises_red_lowers():
+    import model
+    ranks = {"F": {t: {"PTS": (allowed, rank)} for t, allowed, rank in ((1, 30.0, 3), (2, 44.0, 18), (3, 50.0, 27), (4, 36.0, 9))}}
+    assert model.defense_factor(ranks, "F", 2, "PTS") == 1
+    assert model.defense_factor(ranks, "F", 3, "PTS") > 1
+    assert model.defense_factor(ranks, "F", 1, "PTS") < 1
+    zones = {"At rim": (30.0, 25), "Paint": (10.0, 15)}
+    league = {"At rim": 25.0, "Paint": 20.0}
+    assert model.zone_factor({"Paint": 50}, zones, league) == 1
+    assert model.zone_factor({"At rim": 50}, zones, league) > 1
+
+
+def test_over_chance_rises_every_time_the_line_is_lowered():
+    import model
+    history = [12, 18, 25, 9, 21, 17, 30, 14, 19, 22]
+    chances = [model.over_chance(history, 19, line)[0] for line in (24.5, 23.5, 22.5, 21.5, 20.5, 19.5, 18.5, 17.5)]
+    assert all(b > a for a, b in zip(chances, chances[1:])), chances

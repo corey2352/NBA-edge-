@@ -4,11 +4,12 @@ from datetime import date
 from html import escape
 import streamlit as st
 import cards
+import model
 import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v35"
+VERSION = "v37"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN", "FGA", "FGM", "3PA", "FTA", "STL", "BLK", "TO"]
 PART_STATS = ("PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "FGA", "FGM", "3PA", "FTA")
@@ -51,9 +52,9 @@ def verdict(projected, line, defense_rank, zone_rank, blowout=False):
         return "red", "Not an over: heavily favored game, starters may sit late"
     if not ranks:
         return "orange", "Projected over, matchup not loaded"
-    if min(ranks) <= 10:
+    if min(ranks) <= model.TOUGH_RANK:
         return "red", "Avoid the over: tough defense or tough primary zone"
-    if min(ranks) >= 16:
+    if min(ranks) >= model.SOFT_RANK:
         return "green", "Good over: projected over against a softer defense"
     return "orange", "Projected over, average matchup"
 
@@ -104,9 +105,10 @@ def bar_chart(games, stat, line, names):
             + cards_html)
 
 
-def hit_rates(r, season, opponent, names, book_line=None, mates=()):
+def hit_rates(r, season, opponent, names, book_line=None, mates=(), chance=None):
     """Stat tabs, line, filters, hit rates and chart. Returns (stat, full-game line, book line).
-    mates: [(name, ids of games that teammate played)] for the with/without filter."""
+    mates: [(name, ids of games that teammate played)] for the with/without filter.
+    chance: draws the over/under probability for the chosen line, right under the line box."""
     pid = r["player"]["id"]
     current = with_rest([g for g in r["base"]["splits"]["Season"] if minutes(g) > 0])
     stat = st.segmented_control("Stat", CHOICES, default="PTS", key="edge_stat", label_visibility="collapsed") or "PTS"
@@ -172,6 +174,10 @@ def hit_rates(r, season, opponent, names, book_line=None, mates=()):
     line = st.number_input("LINE (tap − or + to change)", min_value=0.0, value=start, step=1.0, format="%.1f",
                            key=f"edge_line_{pid}_{stat}_{part}_{st.session_state.get('edge_source')}_{book}")
     st.caption(note if book is not None else f"{note} The starting number is from his last 10 games, NOT a sportsbook line.")
+    if not whole:
+        st.caption("Over chance is only worked out for the full game.")
+    elif chance:
+        chance(stat, line, book)
 
     spans = [(label, pool[:n]) for label, n in SPANS.items()] + [("H2H", h2h)]
     tiles = ""
@@ -207,20 +213,18 @@ GOOD, FAIR, BAD, NONE = "#22c55e", "#facc15", "#ef4444", "#52617d"
 POINT_STATS = ("PTS", "PRA", "PR", "PA", "3PM")
 
 
-def zone_color(rank, over, attempts):
-    """Green: soft defense there AND he is projected over the line. Red: tough defense there."""
-    if rank is None or over is None or not attempts:
+def zone_color(rank, attempts):
+    """Green: soft defense there. Yellow: neutral. Red: tough. The projection moves the same way."""
+    if rank is None or not attempts:
         return NONE
-    if rank <= 10:
-        return BAD
-    return GOOD if rank >= 16 and over else FAIR
+    return (BAD, FAIR, GOOD)[model.matchup(rank) + 1]
 
 
-def court(zones, ranks, over, stat="PTS", shade=None):
+def court(zones, ranks, stat="PTS", shade=None):
     """Half court as an image. Color = good or bad for the line; label = share, FG% and opponent rank."""
     by_name = {z["Zone"]: z for z in zones}
     rank_of = {z: (ranks or {}).get(z, (None, None))[1] for z in shots.ZONES}
-    fill = {z: zone_color(rank_of[z], over, by_name.get(z, {}).get("Attempts/game")) for z in shots.ZONES}
+    fill = {z: zone_color(rank_of[z], by_name.get(z, {}).get("Attempts/game")) for z in shots.ZONES}
 
     if stat == "3PM":
         fill.update({z: NONE for z in shots.ZONES if z not in ("Corner 3", "Above break 3")})
@@ -270,7 +274,7 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
     if found:
         role = {"G": "guards", "F": "forwards", "C": "centers"}[group]
         tiles = "".join(f'<div class="tile"><small>{k} allowed</small><br><b style="font-size:1.25rem">{v:.1f}</b><br>'
-                        f'<span style="background:{zone_color(rank, True, 1)};color:#06120a;border-radius:6px;padding:1px 8px">#{rank}</span></div>'
+                        f'<span style="background:{zone_color(rank, 1)};color:#06120a;border-radius:6px;padding:1px 8px">#{rank}</span></div>'
                         for k, (v, rank) in found.items())
         st.markdown(f"**What {opponent_code} allows to {role}** (per game, last 10)")
         st.markdown(f'<div class="g3">{tiles}</div>', unsafe_allow_html=True)
@@ -280,26 +284,25 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
         if stat == "3PM" and r["status"] not in ("out", "long-term out", "not playing"):
             last = [value(g, stat) for g in current[:10]]
             projected = sum(last) / len(last) if last else None
-        over = None if stat not in POINT_STATS or projected is None else projected > line and not r.get("blowout")
         shade = None
         if stat not in POINT_STATS:
             prop_rank = round(sum(used) / len(used)) if used else None
-            shade = zone_color(prop_rank, None if projected is None else projected > line and not r.get("blowout"), 1)
-        st.markdown(court(zones, defense, over, stat, shade), unsafe_allow_html=True)
+            shade = zone_color(prop_rank, 1)
+        st.markdown(court(zones, defense, stat, shade), unsafe_allow_html=True)
         if stat not in POINT_STATS:
             st.caption(f"Zones don't apply to {stat}, so the whole court shows one color: {opponent_code}'s defense against his position "
-                       f"for {stat}. GREEN: soft and he is projected over {line:g}. YELLOW: average, or soft but not over. RED: tough. GREY: no data.")
+                       f"for {stat}. GREEN: soft, projection goes up. YELLOW: neutral, no change. RED: tough, projection goes down. GREY: no data.")
         elif not defense:
             st.caption("Grey until the opponent's defense is loaded.")
         else:
-            st.caption(f"GREEN: soft defense there and {'he is' if over else 'would need him'} projected over {line:g}. "
-                       "YELLOW: average, or soft but not projected over. RED: tough defense there.")
+            st.caption("GREEN (rank 21-30): soft there, raises his points. YELLOW (11-20): neutral, no change. "
+                       "RED (1-10): tough there, lowers them. Zones count by how much he scores from each one.")
         st.caption(f"FG% and share of his field-goal points are from his last 10 games. DEF # is {opponent_code}'s rank, 1 is hardest.")
         primary = max(zones, key=lambda z: z["Share of points"])["Zone"]
         if stat in ("PTS", "PRA", "PR", "PA"):
             zone_rank = defense.get(primary, (None, None))[1]
         rows = "".join(f'<tr><td>{z["Zone"]}</td><td>{z["Attempts/game"]}</td><td>{z["FG%"]}%</td><td>{z["Share of points"]}%</td>'
-                       f'<td><span style="background:{zone_color(defense.get(z["Zone"], (None, None))[1], over, z["Attempts/game"])};color:#06120a;border-radius:6px;padding:2px 8px">'
+                       f'<td><span style="background:{zone_color(defense.get(z["Zone"], (None, None))[1], z["Attempts/game"])};color:#06120a;border-radius:6px;padding:2px 8px">'
                        f'{defense.get(z["Zone"], (None, None))[1] or "N/A"}</span></td><td>{_allowed(defense, z["Zone"])}</td></tr>' for z in zones)
         st.markdown(f'<div class="nx"><table><tr><th>Zone</th><th>Shots</th><th>FG%</th><th>Share</th><th>Rank</th><th>Allows</th></tr>{rows}</table></div>',
                     unsafe_allow_html=True)
@@ -331,15 +334,14 @@ def scoring_types(pid, current, defense, opponent_code, stat, line, projected):
     if not rows:
         st.info("No scoring plays found for his recent games.")
         return
-    over = None if stat not in POINT_STATS or projected is None else projected > line
     body = ""
     for row in rows:
         rank = defense.get(row["Type"], (None, None))[1]
         body += (f'<tr><td>{row["Type"]}</td><td>{row["Points"]:.1f} ({row["Share"]}%)</td><td>'
-                 f'<span style="background:{zone_color(rank, over, row["Points"])};color:#06120a;border-radius:6px;padding:2px 8px">{rank or "N/A"}</span></td><td>{_allowed(defense, row["Type"])}</td></tr>')
+                 f'<span style="background:{zone_color(rank, row["Points"])};color:#06120a;border-radius:6px;padding:2px 8px">{rank or "N/A"}</span></td><td>{_allowed(defense, row["Type"])}</td></tr>')
     st.markdown(f'<div class="nx"><table><tr><th>Type</th><th>Points</th><th>{opponent_code} rank</th><th>Allows</th></tr>{body}</table></div>', unsafe_allow_html=True)
     st.caption("Points per game, last 10. Sorted from ESPN's shot descriptions, so these are my own groups, not PickFinder's "
-               "play types. Green is good for your line, red is tough defense, 1 is hardest.")
+               "play types. Green is soft, yellow neutral, red tough, 1 is hardest.")
 
 
 def leaders(players, hist, team_id):
