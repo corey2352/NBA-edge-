@@ -287,3 +287,30 @@ def test_returning_player_is_limited_and_teammates_come_down():
     row = {"player": players[1], "minutes": 34.0, "stats": dict(block), "scenarios": {"normal": dict(block)}}
     model.teammate_back([row], logs, [1, 2], back)
     assert row["stats"]["PTS"] < 24 and row["back_effect"]["PTS"] < 0
+
+
+def test_tuning_follows_what_past_games_show():
+    import engine, model
+    def game(pts):
+        return {"min": "30", "pts": pts, "reb": 5, "ast": 4, "fga": 15, "fta": 4}
+    new_role = {p: [game(20)] * 20 + [game(10)] * 20 for p in range(8)}  # newest first
+    blend = model.tune(new_role)
+    assert blend["PTS"] < 0 and blend["REB"] == 0
+    assert model.tune({1: new_role[1][:8]})["PTS"] == 0
+    hot = [game(30)] * 5 + [game(10)] * 25
+    pts = lambda b: b["rates"]["PTS"] * b["minutes"]
+    assert pts(engine.baseline(hot, {"PTS": .75})) < pts(engine.baseline(hot))
+
+
+def test_heavily_favored_games_trim_starters_and_block_overs():
+    import model, player
+    def row(starter, mins):
+        block = {"PTS": 20.0, "REB": 5.0}
+        return {"starter": starter, "minutes": mins, "stats": dict(block), "scenarios": {"normal": dict(block)}}
+    rows = [row(True, 34.0), row(False, 20.0)]
+    model.apply_blowout_risk(rows, -6)
+    assert rows[0]["minutes"] == 34 and not rows[0]["blowout"]
+    model.apply_blowout_risk(rows, 13)
+    assert rows[0]["blowout"] and rows[0]["minutes"] < 32 and rows[0]["stats"]["PTS"] < 20
+    assert rows[0]["scenarios"]["normal"] == rows[0]["stats"] and rows[1]["stats"]["PTS"] > 20
+    assert player.verdict(25, 20, 28, 28, True)[0] == "red"

@@ -79,14 +79,35 @@ def confidence(games):
     return round(50 * min(len(mins), 15) / 15 + 50 * steady)
 
 
-def backtest(logs, last=10):
+TUNE_STEPS = (0, -.5, -.25, .25, .5, .75)  # below zero means trust recent form more
+
+
+def tune(logs, skip=0, depth=15):
+    """For each stat, how far to pull recent form toward (or away from) the season average, judged on past games.
+    `skip` leaves out the newest games so the choice can be checked on games it has not seen."""
+    samples = {s: [] for s in ("MIN", "PTS", "REB", "AST")}
+    for games in logs.values():
+        played = [g for g in games if minutes(g) > 0]
+        for i in range(skip, min(skip + depth, len(played) - 5)):
+            past = played[i + 1:]
+            base = baseline(past)
+            for s, found in samples.items():
+                if s == "MIN":
+                    found.append((base["minutes"], mean(map(minutes, past)), minutes(played[i])))
+                else:
+                    found.append((base["rates"][s] * base["minutes"], mean(g[s.lower()] for g in past), played[i][s.lower()]))
+    return {s: min(TUNE_STEPS, key=lambda w: sum(abs(r + w * (avg - r) - actual) for r, avg, actual in found))
+            if len(found) >= 60 else 0 for s, found in samples.items()}
+
+
+def backtest(logs, last=10, blend=None):
     """Walk forward: each game is predicted only from earlier games."""
     errors = {s: ([], []) for s in ("PTS", "REB", "AST", "PRA")}
     for games in logs.values():
         played = [g for g in games if minutes(g) > 0]  # newest first
         for i in range(min(last, len(played) - 5)):
             past = played[i + 1:]
-            base = baseline(past)
+            base = baseline(past, blend)
             for s, (model_error, naive_error) in errors.items():
                 actual = sum(played[i][k] for k in STATS[s])
                 guess = sum(base["rates"][k.upper()] for k in STATS[s]) * base["minutes"]
@@ -96,7 +117,7 @@ def backtest(logs, last=10):
              "Bias": round(mean(m), 2), "Tests": len(m)} for s, (m, n) in errors.items() if m]
 
 
-def backtest_detail(logs, last=10):
+def backtest_detail(logs, last=10, blend=None):
     """One row per tested player game: error by stat plus the situation it was played in."""
     teams = {}
     for pid, games in logs.items():
@@ -111,7 +132,7 @@ def backtest_detail(logs, last=10):
         played = [g for g in games if minutes(g) > 0]
         for i in range(min(last, len(played) - 5)):
             game, past = played[i], played[i + 1:]
-            base = baseline(past)
+            base = baseline(past, blend)
             team = game["team"].get("id")
             row = {"date": game["game"]["date"],
                    "rest": (date.fromisoformat(game["game"]["date"]) - date.fromisoformat(past[0]["game"]["date"])).days,
@@ -401,15 +422,30 @@ def apply_zones(rows, points_by_player, opp_zones, league_zones):
     return rows
 
 
-def apply_blowout_risk(rows):
-    """Averages already include a normal share of blowouts (about 15%). Extra risk pulls toward the blowout case."""
+BIG_SPREAD = 9.0  # my cut-off for "heavily favored", not a proven number
+
+
+def apply_blowout_risk(rows, spread):
+    """Heavily favored games: starters on both sides are likely to sit late, so trim their minutes
+    (up to 4) and mark them so they are never called overs. The bench picks some of it up."""
     for r in rows:
-        extra = max(0.0, (r.get("risk") or 0) - .15)
-        if not extra or "blowout" not in r["scenarios"]:
-            continue
-        r["minutes"] = (1 - extra) * r["minutes"] + extra * r["blow_minutes"]
-        for stat in r["stats"]:
-            blended = (1 - extra) * r["stats"][stat] + extra * r["scenarios"]["blowout"][stat]
-            r["stats"][stat] = blended
-            r["scenarios"]["normal"][stat] = blended
+        r["blowout"], r["blowout_trim"] = False, 0.0
+    if spread is None or abs(spread) < BIG_SPREAD:
+        return rows
+    trim = min(4.0, (abs(spread) - 6) * .35)
+
+    def shift(r, change):
+        factor = (r["minutes"] + change) / r["minutes"]
+        r["minutes"] += change
+        for block in (r["stats"], r["scenarios"].get("normal"), r["scenarios"].get("injury_adjusted")):
+            for stat in block or {}:
+                block[stat] = block[stat] * factor if block is r["stats"] else r["stats"][stat]
+
+    starters = [r for r in rows if r["starter"] and r["minutes"] > trim]
+    bench = [r for r in rows if not r["starter"] and r["minutes"] >= 8]
+    for r in starters:
+        shift(r, -trim)
+        r["blowout"], r["blowout_trim"] = True, trim
+    for r in bench:
+        shift(r, min(3.0, trim * len(starters) / len(bench)))
     return rows

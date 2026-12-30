@@ -51,7 +51,7 @@ def steady_points_rate(played, weighted, fallback):
     return volume * (.7 * season + .3 * recent)
 
 
-def baseline(logs):
+def baseline(logs, blend=None):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
     Weights are configurable defaults, not historically optimized: season 45%,
@@ -77,6 +77,14 @@ def baseline(logs):
     expected_minutes = expected_playing_time(played)
     rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
     rates['PTS'] = steady_points_rate(played, weighted, rates['PTS'])
+    if blend:  # pull toward the season average by however much tested best on real games
+        own_minutes = expected_minutes
+        expected_minutes += blend.get('MIN', 0) * (average([minutes(g) for g in played]) - own_minutes)
+        for s in BASE_STATS:
+            recent = rates[s] * own_minutes
+            season = average([value(g, s) for g in played])
+            total = recent + blend.get(s, 0) * (season - recent)
+            rates[s] = total / expected_minutes if expected_minutes else 0.0
     fga_rate = weighted(lambda rows: rate(rows, 'fga'))
     fg3a_rate = weighted(lambda rows: rate(rows, 'fg3a'))
     fta_rate = weighted(lambda rows: rate(rows, 'fta'))
@@ -216,10 +224,10 @@ def rotation_minutes(raw, vacated, caps):
     return result
 
 
-def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None):
+def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None, blend=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
-    bases = {p['id']: baseline(logs.get(p['id'], [])) for p in players}
+    bases = {p['id']: baseline(logs.get(p['id'], []), blend) for p in players}
     active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}

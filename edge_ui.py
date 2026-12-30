@@ -13,7 +13,7 @@ from engine import OUT
 from data_edge import team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v22"
+VERSION = "v25"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -32,6 +32,11 @@ CSS = r"""
 .nx th{color:#8fa3c4;font-weight:600;text-align:right;border:0;padding:5px 3px}
 .nx td{text-align:right;border:0;border-top:1px solid #1b2a47;padding:6px 3px;white-space:nowrap}
 .nx th:first-child,.nx td:first-child{text-align:left}
+.nx{max-width:100%;box-sizing:border-box;overflow-x:auto}
+.nx td:first-child{white-space:normal}
+.nx th{padding-left:3px}
+.nx.kv td{white-space:normal;vertical-align:top;overflow-wrap:anywhere}
+.nx.kv td:first-child{width:52%;padding-right:10px}
 .g4{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
 .g3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .tile{background:#101c35;border:1px solid #223457;border-radius:12px;padding:8px 3px;text-align:center;line-height:1.35}
@@ -195,7 +200,7 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         roster_rows = [p for p in ctx['players'] if (p.get('team') or {}).get('id') == tid]
         line = game.get('spread')
         if line is not None and idx == 0: line = -line
-        out[tid] = project_team(roster_rows, ctx['hist'], statuses, restrictions, {}, line, game.get('total'))
+        out[tid] = project_team(roster_rows, ctx['hist'], statuses, restrictions, {}, line, game.get('total'), blend=ctx.get('blend'))
         ids = [p['id'] for p in roster_rows]
         team_hist = {p: [g for g in ctx['hist'].get(p, []) if g['team'].get('id') == tid] for p in ids}
         model.teammate_out(out[tid], team_hist, ids, [p for p in ids if statuses.get(p) == 'out'])
@@ -213,7 +218,7 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         if zones:
             averages = {z: sum(t[z][0] for t in zones.values()) / len(zones) for z in shots.ZONES}
             model.apply_zones(out[tid], ctx.get('zone_points') or {}, zones.get(ctx['tids'][1 - idx]), averages)
-        model.apply_blowout_risk(out[tid])
+        model.apply_blowout_risk(out[tid], game.get('spread'))
         rates = model.usage(team_hist, ids)
         for r in out[tid]:
             r['usage'] = rates.get(r['player']['id'])
@@ -252,7 +257,7 @@ def _load(event, today, with_defense=True):
             pace[tid] = team_pace(tuple(sorted(recent, key=recent.get, reverse=True)[:10]))
     if game_started(event):  # live spreads and totals would distort pace, total and blowout estimates
         game = {**game, 'spread': None, 'total': None, 'home_implied': None, 'away_implied': None}
-    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points,
+    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
             'day': today, 'season': season}
 
 
@@ -400,6 +405,8 @@ def _groups(rows):
                                  ('Starters<br>Unders', True, False), ('Bench<br>Unders', False, False)):
         changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in rows
                    if r['starter'] == starter and r['minutes'] >= 10 and r['status'] not in OUT and _average(r, 'PRA') >= 5]
+        if starter and over and any(r.get('blowout') for r in rows):
+            changes = [min(c, 0) for c in changes]
         picked = [c for c in changes if (c >= 3 if over else c <= -3)]
         out.append((title, sum(picked) / len(picked) if picked else None, len(picked), len(changes), over))
     return out
@@ -413,6 +420,8 @@ def _banner(game, rows):
     total, spread = game.get('total'), game.get('spread')
     pace = '—' if total is None else 'High' if total >= 233 else 'Low' if total <= 221 else 'Average'
     risk = next((r['risk'] for r in rows if r['risk'] is not None), None)
+    if any(r.get('blowout') for r in rows):
+        _box(f'<b style="color:{AMBER}">Heavily favored game: no starter overs.</b> Their minutes are trimmed for sitting late.')
     _box(f'<div style="text-align:center">⭐ <b>Game Favors: {favors}</b><br><small style="color:#cfe9d8">Total: {f"{total:g}" if total is not None else "—"}'
          f' | Scoring: {pace} | Blowout Risk: {f"{round(100 * risk)}%" if risk is not None else "—"}</small></div>',
          'background:linear-gradient(90deg,#0b3a24,#0f5132);border-color:#1f9d57')
@@ -434,7 +443,7 @@ def _pace_card(ctx, rows):
         changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in rows
                    if r['starter'] and r['status'] not in OUT and (r['player'].get('team') or {}).get('id') == tid and _average(r, 'PRA') >= 5]
         change = sum(changes) / len(changes) if changes else None
-        call = model.starter_call(expected, change)
+        call = 'bad' if any(r.get('blowout') for r in rows) else model.starter_call(expected, change)
         text, color = {'good': ('GOOD for overs', GREEN), 'bad': ('NOT good for overs', RED), 'mixed': ('No clear lean', AMBER)}[call]
         _box(f'<div style="display:flex;justify-content:space-between;align-items:center"><b>{cards.logo(code, 22)} {code} starters</b>'
              f'<b style="color:{color}">{text}</b></div><small>Projected PRA {"—" if change is None else f"{change:+.1f}%"} vs their season average, pace included.</small>')
@@ -551,12 +560,13 @@ def _inputs(r):
             ['Minutes: season / last 5', f"{mean(games):.1f} / {mean(games[:5]):.1f}"],
             ['Usage rate', f"{r['usage']:.1f}%" if r['usage'] else '—'],
             ['FG%: season / last 5', f"{fg(games)} / {fg(games[:5])}"],
-            ['Defense vs position: PTS / REB / AST', ' / '.join(change(defense.get(s, 1)) for s in ('PTS', 'REB', 'AST'))],
-            ['Shot zone matchup (points)', change(r.get('zone_factor', 1))],
+            ['Defense vs position', '<br>'.join(f'{s} {change(defense.get(s, 1))}' for s in ('PTS', 'REB', 'AST'))],
+            ['Shot zones (points)', change(r.get('zone_factor', 1))],
             ['Pace', change(r.get('pace_factor', 1))],
             ['Foul risk', change(r['foul']['factor'] if r.get('foul') else 1)],
-            *([['Coming back', f"missed {r['back'][0]}, about {r['back'][1]:.0f} min max (estimate)"]] if r.get('back') else []),
-            *([['Teammate returning: MIN / PTS', f"{r['back_effect']['MIN']:+.1f} / {r['back_effect']['PTS']:+.1f}"]] if r.get('back_effect') else [])]
+            *([['Blowout risk', f"-{r['blowout_trim']:.1f} min (no overs)"]] if r.get('blowout') else []),
+            *([['Coming back', f"Missed {r['back'][0]}. About {r['back'][1]:.0f} min max (estimate)"]] if r.get('back') else []),
+            *([['Teammate back: MIN / PTS', f"{r['back_effect']['MIN']:+.1f} / {r['back_effect']['PTS']:+.1f}"]] if r.get('back_effect') else [])]
 
 
 def _why(ctx, r):
@@ -664,7 +674,7 @@ def _player_detail(ctx, r):
           f'<div class="tile" style="margin-top:8px"><small>Consistency</small>{bar(f"{steady}%" if steady is not None else "—", steady or 0, BLUE)}</div></div></div>')
     with st.expander('Why this projection?', expanded=True):
         st.write(_why(ctx, r))
-        _html('<div class="nx">' + _table(['What went in', ''], _inputs(r)) + '</div>')
+        _html('<div class="nx kv">' + _table(['What went in', ''], _inputs(r)) + '</div>')
 
     split = r.get('splits_out')
     if split:
@@ -878,12 +888,19 @@ def _accuracy(ctx):
     _html('<div style="text-align:center"><b style="font-size:1.1rem">Model Performance</b></div>')
     tab = st.segmented_control('View', ['Overall', 'By Stat', 'By Situation'], default='Overall',
                                key='edge_result_tab', label_visibility='collapsed') or 'Overall'
-    tests = model.backtest_detail(ctx['hist'])
+    tests = model.backtest_detail(ctx['hist'], blend=ctx.get('blend'))
     if not tests:
         st.info('Not enough games to test yet.')
         return
     mae = lambda group, s: sum(abs(t[s]) for t in group) / len(group)
     if tab == 'Overall':
+        unseen = model.tune(ctx['hist'], skip=5)
+        before, after = model.backtest_detail(ctx['hist'], 5), model.backtest_detail(ctx['hist'], 5, unseen)
+        if before:
+            body = [[label, f'{mae(before, k):.2f}', f'{mae(after, k):.2f}']
+                    for k, label in (('MIN', 'Minutes'), ('PTS', 'Points'), ('REB', 'Rebounds'), ('AST', 'Assists'), ('PRA', 'PRA'))]
+            _box('<b>Did the tuning help?</b>' + _table(['Average miss', 'Before', 'After'], body)
+                 + '<small>Lower is better. Tuned on older games, then checked on the last 5 it had not seen.</small>')
         misses = [abs(t['MIN']) for t in tests]
         _box(f'<div style="text-align:center"><b>Minutes are off by {sum(misses) / len(misses):.1f} on average</b><br>'
              f'<small>Within 4 minutes in {100 * sum(m <= 4 for m in misses) / len(misses):.0f}% of {len(misses)} tested games</small></div>')
@@ -897,7 +914,7 @@ def _accuracy(ctx):
             x=alt.X('Date:N', sort=None, title=None), y=alt.Y('Average miss:Q', title=None),
             color=alt.Color('Stat:N', scale=alt.Scale(range=['#ff9d2e', BLUE]), legend=alt.Legend(orient='top', title=None))), width='stretch')
     elif tab == 'By Stat':
-        body = [[r['Stat'], r['Model avg miss'], r['Season-average miss'], r['Bias'], r['Tests']] for r in model.backtest(ctx['hist'])]
+        body = [[r['Stat'], r['Model avg miss'], r['Season-average miss'], r['Bias'], r['Tests']] for r in model.backtest(ctx['hist'], blend=ctx.get('blend'))]
         _box(_table(['Stat', 'Model', 'Season avg', 'Bias', 'Tests'], body))
     else:
         body = []
@@ -906,7 +923,8 @@ def _accuracy(ctx):
             group = [t for t in tests if test(t)]
             body.append([label, f"{mae(group, 'PRA'):.1f}" if group else '—', len(group)])
         _box('<b>Performance by Situation</b>' + _table(['Situation', 'PRA MAE', 'Tests'], body))
-    st.caption('Each of the last 10 games is predicted from earlier games only. Tests the recent-form model, not injury, defense or blowout adjustments.')
+    st.caption('Apart from the tuning check, these include games used to tune, so they can look a bit better than real life. '
+               'Each of the last 10 games is predicted from earlier games only. Tests the recent-form model, not injury, defense or blowout adjustments.')
 
 
 def _settings():

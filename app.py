@@ -13,7 +13,7 @@ import slip
 from core import CT, parse_games, normalize_nba_game
 from data_edge import games_for_date, clear_provider_cache, ProviderError
 
-VERSION = "v22"
+VERSION = "v25"
 st._config.set_option("theme.base", "dark")
 st._config.set_option("theme.primaryColor", "#7c5cff")
 st._config.set_option("theme.backgroundColor", "#050b18")

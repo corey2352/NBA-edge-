@@ -8,7 +8,7 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v22"
+VERSION = "v25"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN"]
 SPANS = {"L5": 5, "L10": 10, "L15": 15, "L20": 20, "Season": None}
@@ -38,11 +38,13 @@ def with_rest(games):
     return out
 
 
-def verdict(projected, line, defense_rank, zone_rank):
+def verdict(projected, line, defense_rank, zone_rank, blowout=False):
     """Rank 1 is toughest, 30 weakest."""
     ranks = [x for x in (defense_rank, zone_rank) if x is not None]
     if projected <= line:
         return "red", "Not an over: projection is at or under the line"
+    if blowout:
+        return "red", "Not an over: heavily favored game, starters may sit late"
     if not ranks:
         return "orange", "Projected over, matchup not loaded"
     if min(ranks) <= 10:
@@ -215,11 +217,11 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
         if stat == "3PM" and r["status"] not in ("out", "long-term out", "not playing"):
             last = [value(g, stat) for g in current[:10]]
             projected = sum(last) / len(last) if last else None
-        over = None if stat not in POINT_STATS or projected is None else projected > line
+        over = None if stat not in POINT_STATS or projected is None else projected > line and not r.get("blowout")
         shade = None
         if stat not in POINT_STATS:
             prop_rank = round(sum(used) / len(used)) if used else None
-            shade = zone_color(prop_rank, None if projected is None else projected > line, 1)
+            shade = zone_color(prop_rank, None if projected is None else projected > line and not r.get("blowout"), 1)
         st.markdown(court(zones, defense, over, stat, shade), unsafe_allow_html=True)
         if stat not in POINT_STATS:
             st.caption(f"Zones don't apply to {stat}, so the whole court shows one color: {opponent_code}'s defense against his position "
@@ -245,7 +247,7 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
     if projected is None:
         return
     rank = round(sum(used) / len(used)) if used else None
-    color, text = verdict(projected, line, rank, zone_rank)
+    color, text = verdict(projected, line, rank, zone_rank, r.get("blowout", False))
     st.markdown(f"### :{color}[{text}]")
     st.caption(f"Projected {projected:.1f} vs line {line:g}. Position defense rank {rank or '—'}, primary zone rank {zone_rank or '—'}. "
                "A rating, not a guarantee.")
