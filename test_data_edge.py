@@ -460,3 +460,24 @@ def test_pick_record_grades_learns_slowly_and_survives_bad_files(tmp_path):
     path.write_text("not json")
     assert picks.load(path) == {}
     assert picks.merge({"k": row}, {"k": {**row, "line": 1.0}})["k"]["line"] == 19.5  # graded stays
+
+
+def test_best_picks_need_research_behind_them():
+    import picks
+    hot = [24, 25, 22, 26, 18, 23, 27, 21, 25, 17, 22, 24]
+    good = lambda **k: picks.research(**{"line": 19.5, "projection": 22.0, "chance": .68, "history": hot, "minutes": 32,
+                                         "status": "active", "tiers": [0], "blowout_starter": False, **k})
+    score, why = good()
+    assert .6 < score < .9 and "Last 10: 8/10" in why
+    assert good(history=hot[:9]) is None
+    assert good(minutes=15) is None
+    assert good(status="questionable") is None
+    assert good(tiers=[-1]) is None
+    assert good(blowout_starter=True) is None
+    assert good(chance=.55) is None
+    assert good(projection=30.0) is None
+    assert good(history=[10] * 12) is None
+    row = {"date": "d", "away": "a", "pick": "Over", "score": .7}
+    records = {str(i): {**row, "pid": i // 2, "score": .9 - i / 100} for i in range(10)}
+    picks.mark_best(records, "d", "a")
+    assert [k for k, r in records.items() if r["best"]] == ["0", "2", "4"]

@@ -16,7 +16,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v38"
+VERSION = "v39"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -364,6 +364,14 @@ def _insight(ctx):
     return 'Nothing major is moving this game.'
 
 
+def _card_picks(event, ctx):
+    day = ctx.get('day')
+    if not day:
+        return ''
+    best = _best_rows(r for r in picks.load().values() if r['date'] == day.isoformat() and r['away'] == event['away_team'])
+    return f'<div style="margin-top:8px"><b style="font-size:.85rem">Best Picks</b>{best}</div>' if best else ''
+
+
 def _slate_card(event, game, scores, ctx=None):
     start, spread, total = game.get('start'), game.get('spread'), game.get('total')
     home, away = event.get('home_team_abbreviation'), event.get('away_team_abbreviation')
@@ -397,7 +405,8 @@ def _slate_card(event, game, scores, ctx=None):
                   f'<br><b>{count} of {group}</b><br><small>{_safe(", ".join(names)) or "—"}</small></div>')
     return (html + '<div style="border-top:1px solid #223457;margin:8px 0 6px"></div><b style="font-size:.85rem">Game Analysis</b>'
             f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px">{cells}</div>'
-            f'<div class="tile" style="margin-top:6px;text-align:left"><small>💡 <b style="color:{AMBER}">Key Insight:</b> {_safe(_insight(ctx))}</small></div>')
+            f'<div class="tile" style="margin-top:6px;text-align:left"><small>💡 <b style="color:{AMBER}">Key Insight:</b> {_safe(_insight(ctx))}</small></div>'
+            + _card_picks(event, ctx))
 
 
 def _slate(events, today):
@@ -1364,39 +1373,61 @@ def _save_picks(ctx, rows, stats):
                 'away': event['away_team'], 'home': event['home_team'], 'pid': pid, 'name': _name(r['player']), 'stat': stat,
                 'line': float(line), 'projection': round(r['stats'][stat], 2), 'raw': round(raw, 2), 'chance': round(odds[0], 3),
                 'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('blowout', False))}
-    picks.save(picks.merge(picks.load(), new))
+            record = new[f"{ctx['day']}|{event['away_team']}|{pid}|{stat}"]
+            found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'],
+                                   _tiers(ctx, r, parts), r.get('blowout', False) and r['starter'])
+            record['score'], record['why_pick'] = found or (None, '')
+    records = picks.merge(picks.load(), new)
+    picks.save(picks.mark_best(records, ctx['day'].isoformat(), event['away_team']))
     return len(new)
 
 
-def _pick_rows(records):
-    """Strongest recommendations first."""
-    listed = sorted((r for r in records if r['pick'] != 'No pick'), key=lambda r: -abs(r['chance'] - .5))
-    body = []
-    for r in listed:
-        chance = r['chance'] if r['pick'] == 'Over' else 1 - r['chance']
-        color = GREEN if r['pick'] == 'Over' else RED
-        body.append([_safe(r['name']), f'<b style="color:{color}">{r["pick"]} {r["line"]:g}</b> <small>{r["stat"]}</small>',
-                     f'{r["projection"]:.1f}', f'{100 * chance:.0f}%'])
-    return body
+def _tiers(ctx, r, parts):
+    """Matchup color of each part of a stat against his position: 1 green, 0 yellow, -1 red."""
+    letters = str(_position(r) or '').upper()
+    group = 'C' if letters == 'C' else 'G' if 'G' in letters else 'F'
+    team_id = (r['player'].get('team') or {}).get('id')
+    opponent = next((t for t in ctx['tids'] if t != team_id), None)
+    found = (ctx.get('ranks') or {}).get(group, {}).get(opponent, {})
+    return [model.matchup(found[k.upper()][1]) for k in parts if k.upper() in found]
+
+
+def _call(r):
+    chance = r['chance'] if r['pick'] == 'Over' else 1 - r['chance']
+    color = GREEN if r['pick'] == 'Over' else RED
+    return f'<b style="color:{color}">{r["pick"]} {r["line"]:g}</b> <small>{r["stat"]}</small>', f'{100 * chance:.0f}%'
+
+
+def _best_rows(records):
+    out = ''
+    for r in sorted((r for r in records if r.get('best')), key=lambda r: -r['score']):
+        call, chance = _call(r)
+        out += (f'<div style="padding:7px 0;border-bottom:1px solid #1b2a47">⭐ <b>{_safe(r["name"])}</b> · {call} · <b>{chance}</b>'
+                f'<br><small>{_safe(r.get("why_pick", ""))}</small></div>')
+    return out
 
 
 def _picks_card(ctx, rows):
     event = ctx['event']
     day = ctx['day'].isoformat()
     saved = [r for r in picks.load().values() if r['date'] == day and r['away'] == event['away_team']]
-    _html('<b>Recommended Props</b>')
-    body = _pick_rows(saved)
-    if body:
-        _box(_table(['Player', 'Pick', 'Proj', 'Chance'], body[:12])
-             + '<small>Saved for the Results page. Chances are estimates, not proven.</small>')
+    _html('<b>Best Picks</b>')
+    best = _best_rows(saved)
+    if best:
+        _box(best + '<small>Saved for the Results page. Chances are estimates, not proven.</small>')
     elif saved:
-        _box('Lines are saved, but none is far enough from a coin flip to recommend.')
+        _box('No line in this game passes every check, so nothing is recommended. Skipping is a fine call.')
+    others = sorted((r for r in saved if r['pick'] != 'No pick' and not r.get('best')), key=lambda r: -abs(r['chance'] - .5))
+    if others:
+        with st.expander(f'Other leans, less research behind them ({len(others)})'):
+            _box(_table(['Player', 'Pick', 'Proj', 'Chance'],
+                        [[_safe(r['name']), _call(r)[0], f'{r["projection"]:.1f}', _call(r)[1]] for r in others[:20]]))
     if game_started(event):
         if not saved:
             st.caption('No picks were saved before this game started.')
         return
-    for label, stats, key in (('Get and save points picks (1 credit)', ('PTS',), 'edge_save_pts'),
-                              ('Get and save PTS, REB, AST, PRA picks (4 credits)', MARKET_STATS, 'edge_save_all')):
+    for label, stats, key in (('Find best picks: PTS, REB, AST, PRA (4 credits)', MARKET_STATS, 'edge_save_all'),
+                              ('Points only (1 credit)', ('PTS',), 'edge_save_pts')):
         if st.button(label, key=key, width='stretch'):
             try:
                 count = _save_picks(ctx, rows, stats)
@@ -1407,24 +1438,31 @@ def _picks_card(ctx, rows):
                 st.info('No player lines are posted for this game yet.')
                 return
             st.rerun()
+    st.caption('A best pick needs 58%+ chance, 6 of his last 10 and half his season on that side, 20+ minutes, '
+               'no injury tag, a defense that is not against it, and no blowout risk for a starter over.')
 
 
 def _save_slate(events, today):
     upcoming = [e for e in events if not game_started(e) and e.get('odds_api_event_id')]
     if not upcoming:
         return
-    if st.button(f'Save points picks for all games ({len(upcoming)} credits)', key='edge_save_slate', width='stretch'):
+    chosen = None
+    if st.button(f'Find best picks for all games ({4 * len(upcoming)} credits)', key='edge_save_slate', width='stretch', type='primary'):
+        chosen = MARKET_STATS
+    if st.button(f'Points only for all games ({len(upcoming)} credits)', key='edge_save_slate_pts', width='stretch'):
+        chosen = ('PTS',)
+    if chosen:
         saved = failed = 0
-        bar = st.progress(0.0, 'Saving picks')
+        bar = st.progress(0.0, 'Researching every game')
         for n, event in enumerate(upcoming, 1):
             try:
                 ctx, _ = _prepare(event, today)
-                saved += _save_picks(ctx, ctx['rows'], ('PTS',))
+                saved += _save_picks(ctx, ctx['rows'], chosen)
             except Exception:
                 failed += 1
-            bar.progress(n / len(upcoming), 'Saving picks')
-        st.success(f'Saved {saved} player lines.' + (f' {failed} game(s) could not be loaded.' if failed else '')
-                   + ' Check the Results page after the games.')
+            bar.progress(n / len(upcoming), 'Researching every game')
+        st.success(f'Saved {saved} player lines. Best picks show on each game below.'
+                   + (f' {failed} game(s) could not be loaded.' if failed else ''))
 
 
 def _grade_picks(records, day):
@@ -1467,7 +1505,8 @@ def _grade_picks(records, day):
 
 def _record_table(records):
     body = []
-    groups = [('All picks', records)] + [(s, [r for r in records if r['pick'] == s]) for s in ('Over', 'Under')]
+    groups = [('⭐ Best picks', [r for r in records if r.get('best')]), ('All leans', records)]
+    groups += [(s, [r for r in records if r['pick'] == s]) for s in ('Over', 'Under')]
     groups += [(s, [r for r in records if r['stat'] == s]) for s in MARKET_STATS]
     for label, group in groups:
         hits, misses = picks.tally(group)
@@ -1482,14 +1521,13 @@ def _record_section(day):
         records = _grade_picks(records, day)
     except ProviderError as exc:
         st.error(f'Saved picks could not be graded yet. {exc}')
-    _html('<b>Recommended Props</b>')
+    _html('<b>Best Picks</b>')
     listed = sorted((r for r in records.values() if r['date'] == day.isoformat() and r['pick'] != 'No pick'),
                     key=lambda r: -abs(r['chance'] - .5))
-    if not listed:
-        _box('No picks were saved for this date. Save them from a game page BEFORE tip-off; past lines cannot be loaded afterwards.')
-    else:
+
+    def table(group):
         body = []
-        for r in listed:
+        for r in group:
             found = r.get('result') or 'Waiting'
             color = GREEN if found == 'Hit' else RED if found == 'Miss' else AMBER
             got = '—' if r.get('actual') is None else f'{r["actual"]:g}'
@@ -1497,6 +1535,16 @@ def _record_section(day):
             body.append([f'{_safe(r["name"])}<br><small>{_safe(r["game"])}</small>', f'{r["pick"]} {r["line"]:g} <small>{r["stat"]}</small>',
                          f'<b style="color:{color}">{got}</b>', f'<b style="color:{color}">{found}</b>{note}'])
         _box(_table(['Player', 'Pick', 'Got', 'Result'], body))
+    best = [r for r in listed if r.get('best')]
+    if best:
+        table(best)
+    else:
+        _box('No best picks were saved for this date. Find them BEFORE tip-off; past lines cannot be loaded afterwards.'
+             if not listed else 'No line passed every check on this date.')
+    others = [r for r in listed if not r.get('best')]
+    if others:
+        with st.expander(f'Other leans saved for training ({len(others)})'):
+            table(others[:60])
     overall = _record_table(list(records.values()))
     if overall:
         _box('<b>Your record</b>' + _table(['', 'Hit-Miss', 'Rate'], overall))
