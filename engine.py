@@ -1,6 +1,6 @@
 """NBA Edge projection engine. Rate-based estimates with explicit heuristic scenario labels."""
 from core import STATS, minutes
-from statistics import stdev
+from statistics import median, stdev
 import math
 
 BASE_STATS = ('PTS', 'REB', 'AST')
@@ -28,6 +28,29 @@ def _per_minute(rows, key):
     return sum(float(g.get(key) or 0) for g in rows) / total_minutes if total_minutes else 0.0
 
 
+def expected_playing_time(played):
+    """Recent minutes matter most. Games cut short (under half his usual, often an injury or ejection) are skipped."""
+    usual = median(minutes(g) for g in played[:15])
+    full = [g for g in played if minutes(g) >= .5 * usual] or played
+    return sum(w * average([minutes(g) for g in rows]) for rows, w in ((full[:5], .45), (full[:10], .30), (full, .25)))
+
+
+def _shooting_plays(rows):
+    return sum(float(g.get('fga') or 0) + .44 * float(g.get('fta') or 0) for g in rows)
+
+
+def steady_points_rate(played, weighted, fallback):
+    """Points per minute = recent shot volume x mostly season-long efficiency, so a hot week doesn't run away."""
+    def efficiency(rows):
+        plays = _shooting_plays(rows)
+        return sum(float(g.get('pts') or 0) for g in rows) / plays if plays else None
+    season, recent = efficiency(played), efficiency(played[:10])
+    if season is None or recent is None:
+        return fallback
+    volume = weighted(lambda rows: _shooting_plays(rows) / sum(minutes(g) for g in rows))
+    return volume * (.7 * season + .3 * recent)
+
+
 def baseline(logs):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
@@ -51,8 +74,9 @@ def baseline(logs):
     def rate(rows, key):
         total_mins = sum(minutes(g) for g in rows)
         return sum(float(g.get(key) or 0) for g in rows) / total_mins if total_mins else 0.0
-    expected_minutes = weighted(avg_minutes)
+    expected_minutes = expected_playing_time(played)
     rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
+    rates['PTS'] = steady_points_rate(played, weighted, rates['PTS'])
     fga_rate = weighted(lambda rows: rate(rows, 'fga'))
     fg3a_rate = weighted(lambda rows: rate(rows, 'fg3a'))
     fta_rate = weighted(lambda rows: rate(rows, 'fta'))

@@ -13,7 +13,7 @@ import slip
 from core import CT, parse_games, normalize_nba_game
 from data_edge import games_for_date, clear_provider_cache, ProviderError
 
-VERSION = "v17"
+VERSION = "v22"
 st._config.set_option("theme.base", "dark")
 st._config.set_option("theme.primaryColor", "#7c5cff")
 st._config.set_option("theme.backgroundColor", "#050b18")
@@ -21,7 +21,7 @@ st._config.set_option("theme.secondaryBackgroundColor", "#0f1a30")
 st._config.set_option("theme.textColor", "#f8fafc")
 
 st.set_page_config(
-    page_title="NBA Edge AI",
+    page_title="Corey’s Picks",
     page_icon="🏀",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -62,7 +62,7 @@ if not st.session_state.get("edge_authenticated", False):
     st.markdown(edge_ui.LOGIN, unsafe_allow_html=True)
     with st.form("edge_login_form", clear_on_submit=False):
         entry = st.text_input("Password", type="password", key="edge_password_entry", placeholder="Enter your password")
-        submitted = st.form_submit_button("Unlock NBA Edge", type="primary", width="stretch")
+        submitted = st.form_submit_button("Unlock Corey’s Picks", type="primary", width="stretch")
     if submitted:
         supplied_password = str(entry or "").strip()
         if hmac.compare_digest(supplied_password.encode("utf-8"), configured_password.encode("utf-8")):
@@ -113,7 +113,7 @@ if st.session_state.get("edge_nav") not in NAV:
     st.session_state.edge_nav = "Today"
 page = st.session_state.edge_nav
 with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", key="topbar"):
-    st.markdown('<div class="brand"><div class="ball"></div><div><b>NBA EDGE <span>AI</span></b><br>'
+    st.markdown('<div class="brand"><div class="ball"></div><div><b>COREY’S <span>PICKS</span></b><br>'
                 f'<small>{page} · {VERSION}</small></div></div>', unsafe_allow_html=True, width="content")
     with st.container(key=f"nav_{page}_{st.session_state.get('edge_nav_n', 0)}", width="content"):  # new key closes the menu
         with st.popover("☰"):

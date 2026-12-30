@@ -1,5 +1,6 @@
 """Shot zones from ESPN play-by-play. Coordinates are feet with the hoop at (25, 0)."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from math import hypot
 import streamlit as st
 import data_edge as d
@@ -59,9 +60,35 @@ def parse(payload):
     return out
 
 
+def parse_players(payload):
+    """[(position group, team id, {PTS, REB, AST})] for everyone who played, from the box score."""
+    out = []
+    for block in ((payload or {}).get("boxscore") or {}).get("players") or []:
+        code = str((block.get("team") or {}).get("abbreviation", ""))
+        team = d.ID_BY_ABBR.get(d.FROM_ESPN.get(code, code))
+        for table in block.get("statistics") or []:
+            labels = table.get("labels") or table.get("names") or []
+            for row in table.get("athletes") or []:
+                stats = dict(zip(labels, row.get("stats") or []))
+                letters = str(((row.get("athlete") or {}).get("position") or {}).get("abbreviation", "")).upper()
+                group = "C" if letters == "C" else "G" if "G" in letters else "F" if "F" in letters else None
+                try:
+                    line = {k: float(stats[k]) for k in ("PTS", "REB", "AST")}
+                except (KeyError, ValueError):
+                    continue
+                if group and team:
+                    out.append((group, team, line))
+    return out
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
+def _summary(event_id):
+    payload = d._fetch("ESPN", f"{d.ESPN_SITE}/summary", {"event": event_id})
+    return parse(payload), parse_players(payload)
+
+
 def _game(event_id):
-    return parse(d._fetch("ESPN", f"{d.ESPN_SITE}/summary", {"event": event_id}))
+    return _summary(event_id)[0]
 
 
 def games(ids):
@@ -92,6 +119,17 @@ def player_zones(player_id, logs):
     return out
 
 
+def points_by_zone(event_ids):
+    """{player id: {zone: field-goal points}} over the given games."""
+    out = {}
+    for shots in games(list(event_ids)).values():
+        for shooter, _, where, made, points, _ in shots:
+            if made and where in ZONES:
+                mine = out.setdefault(shooter, dict.fromkeys(ZONES, 0))
+                mine[where] += points
+    return out
+
+
 def player_how(player_id, logs):
     """His points by how they were scored, per game over the last 10."""
     recent = games([g["game"]["id"] for g in logs[:10]])
@@ -102,25 +140,73 @@ def player_how(player_id, logs):
     return sorted((row for row in out if row["Points"]), key=lambda row: -row["Points"])
 
 
+def _finished_games(day, days_back=24):
+    """{event id: (date, [team ids])} for completed regular season games before `day`."""
+    def one(n):
+        stamp = (date.fromisoformat(day) - timedelta(days=n)).strftime("%Y%m%d")
+        try:
+            return d._fetch("ESPN", f"{d.ESPN_SITE}/scoreboard", {"dates": stamp}), stamp
+        except d.ProviderError:
+            return None, stamp
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        boards = list(pool.map(one, range(1, days_back + 1)))
+    if sum(board is None for board, _ in boards) > 3:
+        raise d.ProviderError("incomplete", "ESPN: too many scoreboard requests failed. Try again shortly.")
+    found = {}
+    for board, stamp in boards:
+        for event in (board or {}).get("events") or []:
+            state = ((event.get("status") or {}).get("type") or {})
+            if not state.get("completed") or (event.get("season") or {}).get("type", 2) != 2:
+                continue
+            codes = [str((c.get("team") or {}).get("abbreviation", ""))
+                     for comp in event.get("competitions") or [] for c in comp.get("competitors") or []]
+            teams = [d.ID_BY_ABBR.get(d.FROM_ESPN.get(c, c)) for c in codes]
+            if len(teams) == 2 and all(teams):
+                found[str(event.get("id"))] = (stamp, teams)
+    return found
+
+
+def _ranked(allowed, keys):
+    """{team: {key: (allowed per game, rank)}}; rank 1 allows the least."""
+    out = {}
+    for key in keys:
+        for rank, team in enumerate(sorted(allowed, key=lambda t: allowed[t][key]), 1):
+            out.setdefault(team, {})[key] = (allowed[team][key], rank)
+    return out
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
-def defense_zones(season):
-    """{team: {zone: (field-goal points allowed per game, rank)}} over each team's last 10. Rank 1 is toughest."""
-    players = d.roster(tuple(d.TEAM_BY_ID), season)
-    logs = d.logs(tuple(p["id"] for p in players), season)
-    by_team = {}
-    for p in players:
-        for g in logs.get(p["id"], []):
-            by_team.setdefault(g["team"]["id"], {})[g["game"]["id"]] = g["game"]["date"]
-    recent = {t: sorted(v, key=v.get, reverse=True)[:10] for t, v in by_team.items()}
-    shots = games(sorted({i for ids in recent.values() for i in ids}))
-    allowed = {}
+def league(day: str):
+    """What every team has allowed over its last 10 games: by zone, by shot type and by position."""
+    found = _finished_games(day)
+    recent = {}
+    for event_id, (stamp, teams) in sorted(found.items(), key=lambda kv: kv[1][0], reverse=True):
+        for team in teams:
+            if len(recent.setdefault(team, [])) < 10:
+                recent[team].append(event_id)
+    wanted = sorted({i for ids in recent.values() for i in ids})
+
+    def one(i):
+        try:
+            return i, _summary(i)
+        except d.ProviderError:
+            return i, None
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        data = dict(pool.map(one, wanted))
+    if not wanted or sum(v is None for v in data.values()) > len(wanted) * .1:
+        raise d.ProviderError("incomplete", "ESPN: recent games could not be loaded for defense ranks.")
+    zones, positions, fta = {}, {}, {}
     for team, ids in recent.items():
-        used = [i for i in ids if i in shots]
-        if used:
-            allowed[team] = {z: sum(s[4] for i in used for s in shots[i] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
-                             for z in (*ZONES, *HOW)}
-    result = {}
-    for z in (*ZONES, *HOW):
-        for rank, team in enumerate(sorted(allowed, key=lambda t: allowed[t][z]), 1):
-            result.setdefault(team, {})[z] = (allowed[team][z], rank)
-    return result
+        used = [i for i in ids if data.get(i)]
+        if not used:
+            continue
+        zones[team] = {z: sum(s[4] for i in used for s in data[i][0] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
+                       for z in (*ZONES, *HOW)}
+        fta[team] = sum(1 for i in used for s in data[i][0] if s[1] == team and s[2] == "FT") / len(used)
+        for group in ("G", "F", "C"):
+            rows = [line for i in used for g, other, line in data[i][1] if g == group and other != team]
+            if rows:
+                positions.setdefault(group, {})[team] = {k: sum(r[k] for r in rows) / len(used) for k in ("PTS", "REB", "AST")}
+    return {"zones": _ranked(zones, (*ZONES, *HOW)),
+            "positions": {group: _ranked(teams, ("PTS", "REB", "AST")) for group, teams in positions.items()},
+            "fta": fta, "games": len(wanted)}

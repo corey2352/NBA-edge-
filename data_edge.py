@@ -233,6 +233,7 @@ def parse_gamelog(payload) -> list:
                              "fgm": fgm, "fga": fga, "fg3m": fg3m, "fg3a": fg3a, "ftm": ftm, "fta": fta,
                              "stl": _number(stat.get("STL")), "blk": _number(stat.get("BLK")),
                              "tov": _number(stat.get("TO")),
+                             "pf": _number(stat.get("PF")) if "PF" in stat else None,
                              "team": dict(TEAM_BY_ID.get(mine, {"id": mine})),
                              "game": {"id": event_id, "date": str(game.get("gameDate", ""))[:10],
                                       "home_team_id": other if away else mine,

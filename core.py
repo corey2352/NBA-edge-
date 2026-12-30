@@ -158,3 +158,12 @@ def name_key(name):
     text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode().lower()
     words = "".join(c if c.isalnum() or c == " " else "" if c in ".'" else " " for c in text).split()
     return " ".join(w for w in words if w not in ("jr", "sr", "ii", "iii", "iv", "v"))
+
+
+def game_started(event, now=None):
+    """True once tip-off has passed. Books then post live lines, which are not pregame lines."""
+    try:
+        start = datetime.fromisoformat(str(event["commence_time"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return False
+    return start <= (now or datetime.now(CT))

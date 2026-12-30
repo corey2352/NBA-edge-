@@ -6,9 +6,9 @@ import streamlit as st
 import cards
 import shots
 from core import STATS, minutes
-from data_edge import ProviderError, league_defense, logs
+from data_edge import ProviderError, logs
 
-VERSION = "v17"
+VERSION = "v22"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN"]
 SPANS = {"L5": 5, "L10": 10, "L15": 15, "L20": 20, "Season": None}
@@ -151,11 +151,16 @@ def zone_color(rank, over, attempts):
     return GOOD if rank >= 16 and over else FAIR
 
 
-def court(zones, ranks, over):
+def court(zones, ranks, over, stat="PTS", shade=None):
     """Half court as an image. Color = good or bad for the line; label = share, FG% and opponent rank."""
     by_name = {z["Zone"]: z for z in zones}
     rank_of = {z: (ranks or {}).get(z, (None, None))[1] for z in shots.ZONES}
     fill = {z: zone_color(rank_of[z], over, by_name.get(z, {}).get("Attempts/game")) for z in shots.ZONES}
+
+    if stat == "3PM":
+        fill.update({z: NONE for z in shots.ZONES if z not in ("Corner 3", "Above break 3")})
+    if shade:
+        fill = dict.fromkeys(shots.ZONES, shade)
 
     def tag(x, y, name, title):
         z, rank = by_name.get(name, {}), rank_of[name]
@@ -178,26 +183,32 @@ def court(zones, ranks, over):
     return f'<img class="court" style="width:100%" src="data:image/svg+xml;base64,{base64.b64encode(svg.encode()).decode()}">'
 
 
-def shot_chart(r, season, opponent, opponent_code, stat, line):
+def shot_chart(r, day, opponent, opponent_code, stat, line):
     p, pid = r["player"], r["player"]["id"]
     current = [g for g in r["base"]["splits"]["Season"] if minutes(g) > 0]
     st.markdown("#### Shot chart")
-    if not st.session_state.get("edge_zone_on") and st.button(f"Color the chart: load {opponent_code} defense (first time is slow)",
-                                                            key="edge_zones", type="primary", width="stretch"):
-        st.session_state.edge_zone_on = True
     zones, defense, ranks = None, {}, {}
     try:
-        with st.spinner("Reading ESPN play-by-play"):
+        with st.spinner("Loading shot locations and what every team allows (about a minute the first time)"):
             zones = shots.player_zones(pid, current)
-            if st.session_state.get("edge_zone_on"):
-                defense = shots.defense_zones(season).get(opponent, {})
-                ranks = league_defense(season)
     except ProviderError as exc:
         st.error(str(exc))
+    try:
+        table = shots.league(day)
+        defense, ranks = table["zones"].get(opponent, {}), table["positions"]
+    except ProviderError as exc:
+        st.error(f"Defense ranks unavailable. {exc}")
     letters = str(p.get("position", "")).upper()
     group = "C" if letters == "C" else "G" if "G" in letters else "F"
     found = ranks.get(group, {}).get(opponent, {})
     used = [found[k.upper()][1] for k in STATS.get(stat, ()) if k.upper() in found]
+    if found:
+        role = {"G": "guards", "F": "forwards", "C": "centers"}[group]
+        tiles = "".join(f'<div class="tile"><small>{k} allowed</small><br><b style="font-size:1.25rem">{v:.1f}</b><br>'
+                        f'<span style="background:{zone_color(rank, True, 1)};color:#06120a;border-radius:6px;padding:1px 8px">#{rank}</span></div>'
+                        for k, (v, rank) in found.items())
+        st.markdown(f"**What {opponent_code} allows to {role}** (per game, last 10)")
+        st.markdown(f'<div class="g3">{tiles}</div>', unsafe_allow_html=True)
     zone_rank = None
     if zones and any(z["Attempts/game"] for z in zones):
         projected = projection(r, stat)
@@ -205,9 +216,14 @@ def shot_chart(r, season, opponent, opponent_code, stat, line):
             last = [value(g, stat) for g in current[:10]]
             projected = sum(last) / len(last) if last else None
         over = None if stat not in POINT_STATS or projected is None else projected > line
-        st.markdown(court(zones, defense, over), unsafe_allow_html=True)
+        shade = None
         if stat not in POINT_STATS:
-            st.caption("This chart is about scoring, so it is only colored for points and threes.")
+            prop_rank = round(sum(used) / len(used)) if used else None
+            shade = zone_color(prop_rank, None if projected is None else projected > line, 1)
+        st.markdown(court(zones, defense, over, stat, shade), unsafe_allow_html=True)
+        if stat not in POINT_STATS:
+            st.caption(f"Zones don't apply to {stat}, so the whole court shows one color: {opponent_code}'s defense against his position "
+                       f"for {stat}. GREEN: soft and he is projected over {line:g}. YELLOW: average, or soft but not over. RED: tough. GREY: no data.")
         elif not defense:
             st.caption("Grey until the opponent's defense is loaded.")
         else:
@@ -219,8 +235,8 @@ def shot_chart(r, season, opponent, opponent_code, stat, line):
             zone_rank = defense.get(primary, (None, None))[1]
         rows = "".join(f'<tr><td>{z["Zone"]}</td><td>{z["Attempts/game"]}</td><td>{z["FG%"]}%</td><td>{z["Share of points"]}%</td>'
                        f'<td><span style="background:{zone_color(defense.get(z["Zone"], (None, None))[1], over, z["Attempts/game"])};color:#06120a;border-radius:6px;padding:2px 8px">'
-                       f'{defense.get(z["Zone"], (None, None))[1] or "N/A"}</span></td></tr>' for z in zones)
-        st.markdown(f'<div class="nx"><table><tr><th>Zone</th><th>Shots</th><th>FG%</th><th>Share</th><th>Opp</th></tr>{rows}</table></div>',
+                       f'{defense.get(z["Zone"], (None, None))[1] or "N/A"}</span></td><td>{_allowed(defense, z["Zone"])}</td></tr>' for z in zones)
+        st.markdown(f'<div class="nx"><table><tr><th>Zone</th><th>Shots</th><th>FG%</th><th>Share</th><th>Rank</th><th>Allows</th></tr>{rows}</table></div>',
                     unsafe_allow_html=True)
     else:
         st.info("No shot locations found for his recent games.")
@@ -233,6 +249,11 @@ def shot_chart(r, season, opponent, opponent_code, stat, line):
     st.markdown(f"### :{color}[{text}]")
     st.caption(f"Projected {projected:.1f} vs line {line:g}. Position defense rank {rank or '—'}, primary zone rank {zone_rank or '—'}. "
                "A rating, not a guarantee.")
+
+
+def _allowed(defense, key):
+    value = defense.get(key, (None, None))[0]
+    return "—" if value is None else f"{value:.1f}"
 
 
 def scoring_types(pid, current, defense, opponent_code, stat, line, projected):
@@ -250,8 +271,8 @@ def scoring_types(pid, current, defense, opponent_code, stat, line, projected):
     for row in rows:
         rank = defense.get(row["Type"], (None, None))[1]
         body += (f'<tr><td>{row["Type"]}</td><td>{row["Points"]:.1f} ({row["Share"]}%)</td><td>'
-                 f'<span style="background:{zone_color(rank, over, row["Points"])};color:#06120a;border-radius:6px;padding:2px 8px">{rank or "N/A"}</span></td></tr>')
-    st.markdown(f'<div class="nx"><table><tr><th>Type</th><th>Points</th><th>{opponent_code} rank</th></tr>{body}</table></div>', unsafe_allow_html=True)
+                 f'<span style="background:{zone_color(rank, over, row["Points"])};color:#06120a;border-radius:6px;padding:2px 8px">{rank or "N/A"}</span></td><td>{_allowed(defense, row["Type"])}</td></tr>')
+    st.markdown(f'<div class="nx"><table><tr><th>Type</th><th>Points</th><th>{opponent_code} rank</th><th>Allows</th></tr>{body}</table></div>', unsafe_allow_html=True)
     st.caption("Points per game, last 10. Sorted from ESPN's shot descriptions, so these are my own groups, not PickFinder's "
                "play types. Green is good for your line, red is tough defense, 1 is hardest.")
 

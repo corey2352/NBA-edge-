@@ -4,15 +4,16 @@ import altair as alt
 import streamlit as st
 import cards
 import player
+import shots
 import model
 from core import CT
 from props import fetch_props, MARKETS
-from core import STATS, parse_games, parse_props, name_key
+from core import STATS, minutes, game_started, parse_games, parse_props, name_key
 from engine import OUT
-from data_edge import team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, league_defense, ProviderError, clear_provider_cache
+from data_edge import team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v17"
+VERSION = "v22"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -64,6 +65,7 @@ CSS = r"""
 .login .ball{width:96px;height:96px;margin:0 auto;animation:bounce 1.6s cubic-bezier(.45,0,.55,1) infinite;box-shadow:0 0 46px #f26b1d77}
 .login .ball:after{inset:-8px -40px;border-width:4px}.login .ball:before{background-size:4px 100%,100% 4px}
 .login .shadow{width:66px;height:10px;margin:10px auto 14px;border-radius:50%;background:#000;filter:blur(5px);animation:shade 1.6s cubic-bezier(.45,0,.55,1) infinite}
+.login [data-testid="stHeaderActionElements"]{display:none;}
 .login h1{font-size:2.1rem;letter-spacing:.06em;margin:0;padding:0}
 .login h1 span{background:linear-gradient(90deg,#9b7bff,#3b9bff,#9b7bff);background-size:200% auto;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 3s linear infinite}
 .login small{color:#8fa3c4;letter-spacing:.14em;text-transform:uppercase}
@@ -99,7 +101,7 @@ CSS = r"""
 """
 
 
-LOGIN = ('<div class="login"><div class="ball"></div><div class="shadow"></div><h1>NBA EDGE <span>AI</span></h1>'
+LOGIN = ('<div class="login"><div class="ball"></div><div class="shadow"></div><h1>COREY’S <span>PICKS</span></h1>'
          '<small>Projections · Matchups · Injuries</small></div>')
 
 
@@ -143,6 +145,14 @@ def _open(pid):
     st.rerun()
 
 
+def _season_average(r, stat):
+    games = r['base']['splits']['Season']
+    if not games:
+        return '—'
+    values = [player.value(g, stat) for g in games]
+    return f'{sum(values) / len(values):.1f} this season, {sum(values[:5]) / len(values[:5]):.1f} last 5'
+
+
 def _average(r, stat):
     games = r['base']['splits']['Season']
     return sum(g.get(k, 0) for g in games for k in STATS[stat]) / len(games) if games else 0
@@ -176,6 +186,10 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
     ctx['closeness'] = {'margin': margin, 'away_loss': losses[0], 'home_loss': losses[1]} if statuses == ctx.get('statuses') else ctx.get('closeness')
     if margin is not None:
         game['spread'] = -margin
+    everyone = ctx.get('back') or {}
+    back = {p: n for p, n in everyone.items() if statuses.get(p) in ('returning', 'questionable')}
+    limits = {p: model.return_minutes(ctx['hist'], p, n) for p, n in back.items()}
+    restrictions = {**limits, **restrictions}
     out = {}
     for idx, tid in enumerate(ctx['tids']):
         roster_rows = [p for p in ctx['players'] if (p.get('team') or {}).get('id') == tid]
@@ -185,9 +199,21 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         ids = [p['id'] for p in roster_rows]
         team_hist = {p: [g for g in ctx['hist'].get(p, []) if g['team'].get('id') == tid] for p in ids}
         model.teammate_out(out[tid], team_hist, ids, [p for p in ids if statuses.get(p) == 'out'])
+        model.teammate_back(out[tid], team_hist, ids, [p for p in ids if p in back])
+        for r in out[tid]:
+            pid = r['player']['id']
+            r['back'] = (back[pid], limits[pid]) if pid in back else None
         model.adjust(out[tid], ctx['ranks'], ctx['tids'][1 - idx], ctx['day'])
         paces = ctx.get('pace') or {}
         model.apply_pace(out[tid], model.pace_factor(paces.get(tid), paces.get(ctx['tids'][1 - idx])))
+        drawn = ctx.get('fta') or {}
+        model.apply_fouls(out[tid], ctx['hist'], drawn.get(ctx['tids'][1 - idx]),
+                          sum(drawn.values()) / len(drawn) if drawn else None)
+        zones = ctx.get('zones') or {}
+        if zones:
+            averages = {z: sum(t[z][0] for t in zones.values()) / len(zones) for z in shots.ZONES}
+            model.apply_zones(out[tid], ctx.get('zone_points') or {}, zones.get(ctx['tids'][1 - idx]), averages)
+        model.apply_blowout_risk(out[tid])
         rates = model.usage(team_hist, ids)
         for r in out[tid]:
             r['usage'] = rates.get(r['player']['id'])
@@ -206,20 +232,27 @@ def _load(event, today, with_defense=True):
         if not players:
             raise ProviderError("empty", "ESPN returned no roster players for either team.")
         hist = logs(tuple(p['id'] for p in players), season)
-    ranks = None
-    if with_defense and st.session_state.get('edge_use_dvp'):
-        try:
-            with st.spinner('Ranking all 30 defenses'):
-                ranks = league_defense(season)
-        except ProviderError as exc:
-            st.warning(f'Defense not applied. {exc}')
+    ranks, drawn, zones, zone_points = None, {}, {}, {}
+    try:
+        with st.spinner('Loading what every team allows (about a minute the first time)'):
+            table = shots.league(today.isoformat())
+            ranks, drawn, zones = table['positions'], table.get('fta', {}), table.get('zones', {})
+            last_games = set()
+            for tid in tids:
+                recent = {g['game']['id']: g['game']['date'] for games in hist.values() for g in games if g['team'].get('id') == tid}
+                last_games.update(sorted(recent, key=recent.get, reverse=True)[:10])
+            zone_points = shots.points_by_zone(last_games)
+    except ProviderError as exc:
+        st.warning(f'Defense not applied. {exc}')
     game = (parse_games([event], datetime.fromisoformat(event['commence_time'].replace('Z', '+00:00')).astimezone(CT).date()) or [{}])[0]
     pace = {}
     with st.spinner('Checking both teams\' pace'):
         for tid in tids:
             recent = {g['game']['id']: g['game']['date'] for games in hist.values() for g in games if g['team'].get('id') == tid}
             pace[tid] = team_pace(tuple(sorted(recent, key=recent.get, reverse=True)[:10]))
-    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace,
+    if game_started(event):  # live spreads and totals would distort pace, total and blowout estimates
+        game = {**game, 'spread': None, 'total': None, 'home_implied': None, 'away_implied': None}
+    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points,
             'day': today, 'season': season}
 
 
@@ -239,6 +272,8 @@ def render(events, today, page):
         st.session_state.edge_detail_id = None
     st.session_state.edge_last_game = selected
     event = labels[selected]
+    if game_started(event):
+        st.warning('This game has started. Live odds are hidden. Projections are pregame estimates and do not follow the live score.')
     try:
         ctx = _load(event, today)
     except ProviderError as exc:
@@ -249,7 +284,8 @@ def render(events, today, page):
         return
     statuses, notes = _statuses(ctx['players'], ctx['hist'])
     restrictions = dict(st.session_state.setdefault('edge_caps', {}))
-    ctx.update(statuses=statuses, notes=notes, restrictions=restrictions)
+    ctx.update(statuses=statuses, notes=notes, restrictions=restrictions,
+               back=model.returners(ctx['players'], ctx['hist'], statuses))
     team_rows = _build(ctx, statuses, restrictions)
     full_rows = _build(ctx, {}, {})
     ctx['lineups'] = _lineups(ctx, team_rows)
@@ -260,7 +296,6 @@ def render(events, today, page):
     elif page == 'Injuries': _injuries(ctx, team_rows, full_rows)
     elif page == 'Scenarios': _scenarios(ctx, team_rows)
     elif page == 'Results': _accuracy(ctx)
-    st.toggle('Include opponent defense (slow first load)', key='edge_use_dvp')
     st.caption(st.session_state.get('edge_checked', ''))
 
 
@@ -438,6 +473,7 @@ def _today(ctx, rows):
     _pace_card(ctx, rows)
     _lineup_card(ctx, rows)
     _injury_card(ctx, rows)
+    _takeover(ctx, {tid: [r for r in rows if (r['player'].get('team') or {}).get('id') == tid] for tid in ctx['tids']})
     _html('<b>Key Insights</b>')
     tiles = ''
     for title, avg, n, total, over in groups:
@@ -502,6 +538,27 @@ def _consistency(r):
     return round(max(0, min(100, 100 * (1 - spread / mean))))
 
 
+def _inputs(r):
+    games = r['base']['splits']['Season']
+    def fg(rows):
+        tried = sum(g.get('fga') or 0 for g in rows)
+        return f"{100 * sum(g.get('fgm') or 0 for g in rows) / tried:.0f}%" if tried else '—'
+    def mean(rows):
+        return sum(minutes(g) for g in rows) / len(rows)
+    change = lambda f: f'{100 * (f - 1):+.1f}%'
+    defense = r.get('defense_factors') or {}
+    return [['Expected minutes', f"{r['minutes']:.1f}"],
+            ['Minutes: season / last 5', f"{mean(games):.1f} / {mean(games[:5]):.1f}"],
+            ['Usage rate', f"{r['usage']:.1f}%" if r['usage'] else '—'],
+            ['FG%: season / last 5', f"{fg(games)} / {fg(games[:5])}"],
+            ['Defense vs position: PTS / REB / AST', ' / '.join(change(defense.get(s, 1)) for s in ('PTS', 'REB', 'AST'))],
+            ['Shot zone matchup (points)', change(r.get('zone_factor', 1))],
+            ['Pace', change(r.get('pace_factor', 1))],
+            ['Foul risk', change(r['foul']['factor'] if r.get('foul') else 1)],
+            *([['Coming back', f"missed {r['back'][0]}, about {r['back'][1]:.0f} min max (estimate)"]] if r.get('back') else []),
+            *([['Teammate returning: MIN / PTS', f"{r['back_effect']['MIN']:+.1f} / {r['back_effect']['PTS']:+.1f}"]] if r.get('back_effect') else [])]
+
+
 def _why(ctx, r):
     reasons = []
     mates = [_name(p) for p in ctx['players'] if ctx['statuses'].get(p['id']) == 'out'
@@ -518,6 +575,9 @@ def _why(ctx, r):
         reasons.append(f"Opponent and rest move points {r['pts_adjust']:+.1f}.")
     if abs(r.get('pace_factor', 1) - 1) >= .005:
         reasons.append(f"Matchup pace moves his numbers {100 * (r['pace_factor'] - 1):+.1f}%.")
+    foul = r.get('foul')
+    if foul and abs(foul['factor'] - 1) >= .005:
+        reasons.append(f"Foul risk moves his numbers {100 * (foul['factor'] - 1):+.1f}%.")
     total = ctx['game'].get('total')
     if total is not None:
         reasons.append(f"Game total is {total:g}.")
@@ -564,15 +624,27 @@ def _player_detail(ctx, r):
           f'<div class="tile"><small>Posted Line</small><br><b style="font-size:1.5rem">{f"{line:g}" if line is not None else "—"}</b></div>'
           f'<div class="tile"><small>Model Projection</small><br><b style="font-size:1.5rem">{"—" if projected is None else f"{projected:.1f}"}</b>{diff}</div>'
           f'<div class="tile"><small>Confidence</small>{ring}</div></div>')
-    st.caption('Confidence means how much steady history there is, not the chance to win.')
+    st.caption(f'His average in this stat: {_season_average(r, stat)}. Confidence means how much steady history there is, not the chance to win.')
     if line is not None and projected is not None and abs(projected - line) > max(3, .3 * line):
         st.warning("This projection is far from the book's line. The book may know about news or a role change that this model doesn't.")
 
     scenarios = [[label] + [f"{r['scenarios'][key][s]:.1f}" for s in MAIN]
                  for label, key in (('Normal', 'normal'), ('Blowout', 'blowout'), ('Cold Shooting', 'cold'), ('Both (Blowout + Cold)', 'combined'))]
+    if status not in OUT:
+        scenarios.append(['Foul Trouble'] + [f"{r['scenarios']['normal'][s] * model.FOUL_TROUBLE_MINUTES:.1f}" for s in MAIN])
     _box('<b>Projections by Scenario</b>' + _table(['', *MAIN], scenarios, True))
+    foul = r.get('foul')
+    if foul:
+        shade = {'High': RED, 'Medium': AMBER, 'Low': GREEN}[foul['level']]
+        _box(f'<div style="display:flex;justify-content:space-between"><b>Foul Risk</b><b style="color:{shade}">{foul["level"]}</b></div>'
+             + _table(['', ''], [['Fouls per game', f"{foul['per_game']:.1f}"], ['Fouls per 36 minutes', f"{foul['per36']:.1f}"],
+                                 [f"Games with 5+ fouls (last {foul['games']})", f"{foul['trouble']}%"],
+                                 [f"{opponent_code} free throws drawn vs league", f"{100 * (foul['draw'] - 1):+.0f}%"],
+                                 ['Change to projection', f"{100 * (foul['factor'] - 1):+.1f}%"]]))
+    else:
+        st.caption('Foul risk needs at least 5 games with foul data.')
 
-    player.shot_chart(r, ctx['season'], opponent, opponent_code, stat, chosen_line)
+    player.shot_chart(r, ctx['day'].isoformat(), opponent, opponent_code, stat, chosen_line)
     st.markdown('#### Rebounds and assists')
     _leaders_card(ctx, team_id, pid)
     st.caption('Last 10 games. Potential assists and rebound chances are player-tracking stats that the ESPN feed does not include, so they are not shown.')
@@ -592,6 +664,7 @@ def _player_detail(ctx, r):
           f'<div class="tile" style="margin-top:8px"><small>Consistency</small>{bar(f"{steady}%" if steady is not None else "—", steady or 0, BLUE)}</div></div></div>')
     with st.expander('Why this projection?', expanded=True):
         st.write(_why(ctx, r))
+        _html('<div class="nx">' + _table(['What went in', ''], _inputs(r)) + '</div>')
 
     split = r.get('splits_out')
     if split:
@@ -605,6 +678,8 @@ def _book_line(event, name, stat):
     """(line or None, explanation). One odds credit per stat per game, cached 30 minutes."""
     if stat not in MARKETS:
         return None, 'Sportsbooks do not offer a line for this stat here.'
+    if game_started(event):
+        return None, 'This game has started. Books now post LIVE lines, which cannot be compared with a full-game pregame projection, so none is shown.'
     source = st.session_state.get('edge_source') or 'Sportsbooks'
     try:
         data = fetch_props(st.secrets['ODDS_API_KEY'], event['odds_api_event_id'], MARKETS[stat], player.SOURCES[source])
@@ -618,16 +693,10 @@ def _book_line(event, name, stat):
 
 def _matchups(event, tids, team_rows, opp_logs, league_logs):
     st.subheader('DEFENSE VS POSITION')
-    season = st.session_state.get('edge_selected_date') or datetime.now().date()
-    season = season.year if season.month >= 10 else season.year - 1
-    if st.button('LOAD MATCHUP RANKS', type='primary', width="stretch", key='edge_load_dvp'):
-        st.session_state.edge_dvp = True
-    if not st.session_state.get('edge_dvp'):
-        st.caption('Reads every team\'s game logs from ESPN, so the first load can take a few minutes. No odds credits used.')
-        return
+    season = st.session_state.get('edge_selected_date') or datetime.now(CT).date()
     try:
         with st.spinner('Ranking all 30 defenses'):
-            ranks = league_defense(season)
+            ranks = shots.league(season.isoformat())['positions']
     except ProviderError as exc:
         st.error(str(exc))
         return
@@ -644,7 +713,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
             st.dataframe(table, hide_index=True, width="stretch")
         else:
             st.info('No games found for this defense.')
-    st.caption('Rank 1 allows the least, 30 the most. Counts players on current rosters, so waived players are missing.')
+    st.caption('Rank 1 allows the least, 30 the most. From the box scores of each team\'s last 10 games.')
 
 
 def _volume(ctx, team_rows, full_rows):
@@ -681,6 +750,38 @@ def _out_cards(ctx, rows):
              f'{cards.logo(_abbr(p), 40)}</div>', 'border-color:#5a2231')
 
 
+def _takeover(ctx, team_rows):
+    """For each player ruled out: who the model gives his minutes and production to."""
+    for tid in ctx['tids']:
+        ids = [r['player']['id'] for r in team_rows[tid]]
+        history = {p: [g for g in ctx['hist'].get(p, []) if g['team'].get('id') == tid] for p in ids}
+        gone = sorted((r for r in team_rows[tid] if r['status'] == 'out' and r['base']['minutes'] >= 12),
+                      key=lambda r: -r['base']['minutes'])
+        for missing in gone:
+            oid = missing['player']['id']
+            healthy = _build(ctx, {**ctx['statuses'], oid: 'active'}, ctx['restrictions'])[tid]
+            before = {r['player']['id']: r for r in healthy}
+            gains = []
+            for r in team_rows[tid]:
+                pid = r['player']['id']
+                if pid == oid or r['status'] in OUT:
+                    continue
+                delta = [r['minutes'] - before[pid]['minutes']] + [r['stats'][s] - before[pid]['stats'][s] for s in ('PTS', 'REB', 'AST')]
+                if sum(delta) > .5:
+                    gains.append((sum(delta), r, delta))
+            if not gains:
+                continue
+            body = []
+            for _, r, delta in sorted(gains, key=lambda g: -g[0])[:5]:
+                found = model.with_without(history, ids, r['player']['id'], [oid])
+                shots_change = f"{_signed(found['without']['FGA'] - found['with']['FGA'])} <small>({found['games']}g)</small>" if found else '—'
+                body.append([f'<span style="display:inline-flex;gap:5px;align-items:center">{_face(r["player"]["id"], 24)}{_safe(_short(r["player"]))}</span>',
+                             *[_signed(v) for v in delta], shots_change])
+            _box(f'<b>Who picks up {_safe(_name(missing["player"]))}\'s work</b> {cards.logo(_abbr(missing["player"]), 18)}'
+                 + _table(['Player', 'MIN', 'PTS', 'REB', 'AST', 'Shots'], body)
+                 + '<small>MIN to AST: model estimate against him playing. Shots: real change in games he missed.</small>')
+
+
 def _injuries(ctx, team_rows, full_rows):
     _html('<div style="text-align:center"><b style="font-size:1.1rem">Injury &amp; Volume Tracker</b></div>')
     tab = st.segmented_control('View', ['Volume Changes', 'Injuries', 'Returns'], default='Volume Changes',
@@ -688,6 +789,7 @@ def _injuries(ctx, team_rows, full_rows):
     rows = [r for group in team_rows.values() for r in group]
     if tab == 'Volume Changes':
         _out_cards(ctx, [r for r in rows if r['base']['minutes'] >= 15])
+        _takeover(ctx, team_rows)
         changes = _volume(ctx, team_rows, full_rows)
         for title, sign in (('Top Volume Increases', 1), ('Top Volume Decreases', -1)):
             picked = sorted((c for c in changes if sign * c['pra'] > .2), key=lambda c: -sign * c['pra'])[:4]
@@ -708,20 +810,26 @@ def _injuries(ctx, team_rows, full_rows):
         for r in back:
             p = r['player']
             _box(f'<div style="display:flex;gap:8px;align-items:center">{_face(p["id"], 46)}<div><b>{_safe(_name(p))}</b> {cards.logo(_abbr(p), 20)}<br>'
-                 f'<small>{r["status"].title()} · {_safe(ctx["notes"].get(p["id"], "")[:140])}</small></div></div>')
+                 f'<small>{r["status"].title()} · {_safe(ctx["notes"].get(p["id"], "")[:140])}'
+                 + (f'<br>Missed {r["back"][0]} straight · minutes limited to about {r["back"][1]:.0f} (estimate)' if r.get('back') else '')
+                 + '</small></div></div>')
     else:
         _out_cards(ctx, rows)
         st.markdown('**Change a status**')
         names = {p['id']: f"{_name(p)} ({_abbr(p)})" for p in ctx['players']}
         pid = st.selectbox('Player', list(names), format_func=names.get, key='edge_status_player')
         options = ['active', 'questionable', 'out', 'returning']
+        st.caption('Set “returning” for anyone coming back. His minutes are limited and teammates are adjusted.')
         shown = ctx['statuses'].get(pid, 'active')
         shown = 'out' if shown in OUT else shown
         status = st.selectbox('Status', options, index=options.index(shown), key=f'w_status_{pid}_{shown}')
         cap = st.number_input('Minutes limit (your assumption)', 0, 48, int(ctx['restrictions'].get(pid, 48)), key=f'w_cap_{pid}')
         if status != shown or cap != ctx['restrictions'].get(pid, 48):
             st.session_state.edge_status[pid] = status
-            st.session_state.edge_caps[pid] = cap
+            if cap < 48:
+                st.session_state.edge_caps[pid] = cap
+            else:
+                st.session_state.edge_caps.pop(pid, None)
             st.rerun()
 
 
@@ -776,6 +884,9 @@ def _accuracy(ctx):
         return
     mae = lambda group, s: sum(abs(t[s]) for t in group) / len(group)
     if tab == 'Overall':
+        misses = [abs(t['MIN']) for t in tests]
+        _box(f'<div style="text-align:center"><b>Minutes are off by {sum(misses) / len(misses):.1f} on average</b><br>'
+             f'<small>Within 4 minutes in {100 * sum(m <= 4 for m in misses) / len(misses):.0f}% of {len(misses)} tested games</small></div>')
         _html('<div class="g4">' + ''.join(f'<div class="tile"><small>{s} MAE</small><br><b style="font-size:1.35rem">{mae(tests, s):.1f}</b></div>'
                                            for s in MAIN) + '</div>')
         dates = sorted({t['date'] for t in tests})[-6:]

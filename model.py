@@ -60,6 +60,7 @@ def adjust(rows, ranks, opponent, day):
         days, rest_factor = rest(r["base"]["splits"]["Season"], day)
         factors = {s: rest_factor * defense_factor(ranks, r["player"].get("position"), opponent, s)
                    for s in ("PTS", "REB", "AST")}
+        r["defense_factors"] = {s: defense_factor(ranks, r["player"].get("position"), opponent, s) for s in factors}
         r["rest_days"], r["pts_adjust"] = days, r["stats"]["PTS"] * (factors["PTS"] - 1)
         for block in [r["stats"], *r["scenarios"].values()]:
             for s in factors:
@@ -117,6 +118,7 @@ def backtest_detail(logs, last=10):
                    "star_out": any(game["game"]["id"] not in teams[team][p] for p in keys.get(team, []) if p != pid)}
             for s in ("PTS", "REB", "AST", "PRA"):
                 row[s] = sum(base["rates"][k.upper()] for k in STATS[s]) * base["minutes"] - sum(game[k] for k in STATS[s])
+            row["MIN"] = base["minutes"] - minutes(game)
             out.append(row)
     return out
 
@@ -191,6 +193,75 @@ def stale(logs, ids, team_id):
     return {p for p in ids if max((g["game"]["date"] for g in logs.get(p, []) if minutes(g) > 0), default="") < dates[4]}
 
 
+def _usual(games):
+    played = [minutes(g) for g in games if minutes(g) > 0]
+    return mean(played[:10]) if played else 0
+
+
+def games_missed(logs, ids, pid, team_id):
+    """Team games in a row, most recent first, that he did not appear in. 0 if he never played for this team."""
+    def dates(p):
+        return {g["game"]["date"] for g in logs.get(p, []) if g["team"].get("id") == team_id and minutes(g) > 0}
+    mine = dates(pid)
+    if not mine:
+        return 0
+    return sum(d > max(mine) for d in set().union(*(dates(p) for p in ids)))
+
+
+def returners(players, logs, statuses):
+    """{player id: games missed} for players who may play again after sitting."""
+    out = {}
+    for p in players:
+        pid, team_id = p["id"], p["team"]["id"]
+        status = statuses.get(pid)
+        if status in ("returning", "questionable"):
+            absent = games_missed(logs, [q["id"] for q in players if q["team"]["id"] == team_id], pid, team_id)
+            if status == "returning" or absent >= 2:
+                out[pid] = absent
+    return out
+
+
+def return_minutes(logs, pid, absent):
+    """Minutes ceiling for a first game back. My assumption, not a team's announced restriction."""
+    share = .75 if absent >= 10 else .93 if 2 <= absent < 5 else .85
+    return round(_usual(logs.get(pid, [])) * share, 1)
+
+
+def teammate_back(rows, logs, team_ids, back):
+    """Teammates' recent numbers were built without him, so move them toward their games with him."""
+    for r in rows:
+        pid = r["player"]["id"]
+        r["back_effect"] = None
+        if pid in back or not r["minutes"]:
+            continue
+        recent = [g["game"]["id"] for g in logs.get(pid, []) if minutes(g) > 0][:10]
+        mins, rate = 0.0, {"PTS": 0.0, "REB": 0.0, "AST": 0.0}
+        for other in back:
+            found = with_without(logs, team_ids, pid, [other]) if other in team_ids else None
+            if not found or not recent:
+                continue
+            played = {g["game"]["id"] for g in logs.get(other, []) if minutes(g) > 0}
+            weight = sum(g not in played for g in recent) / len(recent) * found["games"] / (found["games"] + 8)
+            mins += min(0.0, weight * (found["with"]["MIN"] - found["without"]["MIN"]))
+            for s in rate:
+                rate[s] += weight * (found["with_rate"][s.lower()] - found["without_rate"][s.lower()])
+        if not mins and not any(rate.values()):
+            continue
+        old_minutes, before = r["minutes"], r["stats"]["PTS"]
+        r["minutes"] = max(0.0, old_minutes + mins)
+        for s in rate:
+            old = r["stats"][s]
+            new = max(0.0, old * r["minutes"] / old_minutes + rate[s] * r["minutes"])
+            for block in r["scenarios"].values():
+                block[s] *= new / old if old else 0
+            r["stats"][s] = new
+        for block in [r["stats"], *r["scenarios"].values()]:
+            for combo, keys in STATS.items():
+                block[combo] = sum(block[k.upper()] for k in keys)
+        r["back_effect"] = {"MIN": r["minutes"] - old_minutes, "PTS": r["stats"]["PTS"] - before}
+    return rows
+
+
 def apply_injuries(players, logs, report, manual):
     """Statuses from the injury report and recent games. The user's own settings win."""
     statuses, notes = {}, {}
@@ -204,6 +275,14 @@ def apply_injuries(players, logs, report, manual):
             if entry:
                 notes[pid] = entry["note"]
                 statuses[pid] = "long-term out" if entry["status"] == "out" and pid in missing else entry["status"]
+                if pid not in statuses or statuses[pid] != "questionable":
+                    continue
+            absent, usual = games_missed(logs, [p["id"] for p in group], pid, team_id), _usual(logs.get(pid, []))
+            if entry:
+                continue
+            if report and ((2 <= absent < 5 and usual >= 15) or (pid in missing and usual >= 20)):
+                statuses[pid] = "returning"
+                notes[pid] = f"Missed the last {absent} team games and is not on the injury report, so he may be back."
             elif pid in missing:
                 statuses[pid] = "not playing"
     return {**statuses, **manual}, notes
@@ -265,3 +344,72 @@ def expected_margin(home_spread, home_loss, away_loss):
     if home_spread is None:
         return 2.5 + away_loss - home_loss if home_loss or away_loss else None
     return -home_spread + .5 * (away_loss - home_loss)
+
+
+FOUL_TROUBLE_MINUTES = .75  # assumption: a foul-trouble night costs about a quarter of his minutes
+
+
+def foul_profile(games, opp_fta, league_fta):
+    """Foul risk from his last 20 games and how often tonight's opponent gets to the line.
+    His averages already include normal foul trouble, so the minutes factor only reflects the matchup:
+    foul-prone players lose a little against teams that draw many free throws (at most 5%)."""
+    played = [g for g in games if minutes(g) > 0 and g.get("pf") is not None][:20]
+    total = sum(minutes(g) for g in played)
+    if len(played) < 5 or not total:
+        return None
+    per36 = 36 * sum(g["pf"] for g in played) / total
+    prone = max(0.0, min(1.0, (per36 - 3) / 2))
+    draw = opp_fta / league_fta if opp_fta and league_fta else 1.0
+    factor = 1 - max(-.05, min(.05, .3 * prone * (draw - 1)))
+    score = per36 * draw
+    return {"per_game": sum(g["pf"] for g in played) / len(played), "per36": per36,
+            "trouble": round(100 * sum(g["pf"] >= 5 for g in played) / len(played)), "games": len(played),
+            "draw": draw, "factor": factor, "level": "High" if score >= 4.5 else "Medium" if score >= 3.5 else "Low"}
+
+
+def apply_fouls(rows, logs, opp_fta, league_fta):
+    for r in rows:
+        r["foul"] = found = foul_profile(logs.get(r["player"]["id"], []), opp_fta, league_fta)
+        if not found:
+            continue
+        r["minutes"] *= found["factor"]
+        r["blow_minutes"] *= found["factor"]
+        for block in [r["stats"], *r["scenarios"].values()]:
+            for stat in block:
+                block[stat] *= found["factor"]
+    return rows
+
+
+def zone_factor(player_points, opp_zones, league_zones):
+    """Do the zones he scores from match where this defense is soft or tough? 30% weight, capped at 5%."""
+    total = sum(player_points.values())
+    if total < 30 or not opp_zones:
+        return 1.0
+    ratio = sum(points / total * (opp_zones[z][0] / league_zones[z] if league_zones.get(z) else 1)
+                for z, points in player_points.items())
+    return max(.95, min(1.05, 1 + .3 * (ratio - 1)))
+
+
+def apply_zones(rows, points_by_player, opp_zones, league_zones):
+    """Scoring only."""
+    for r in rows:
+        r["zone_factor"] = factor = zone_factor(points_by_player.get(r["player"]["id"], {}), opp_zones, league_zones)
+        for block in [r["stats"], *r["scenarios"].values()]:
+            block["PTS"] *= factor
+            for combo, keys in STATS.items():
+                block[combo] = sum(block[k.upper()] for k in keys)
+    return rows
+
+
+def apply_blowout_risk(rows):
+    """Averages already include a normal share of blowouts (about 15%). Extra risk pulls toward the blowout case."""
+    for r in rows:
+        extra = max(0.0, (r.get("risk") or 0) - .15)
+        if not extra or "blowout" not in r["scenarios"]:
+            continue
+        r["minutes"] = (1 - extra) * r["minutes"] + extra * r["blow_minutes"]
+        for stat in r["stats"]:
+            blended = (1 - extra) * r["stats"][stat] + extra * r["scenarios"]["blowout"][stat]
+            r["stats"][stat] = blended
+            r["scenarios"]["normal"][stat] = blended
+    return rows
