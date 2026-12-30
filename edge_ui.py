@@ -1,5 +1,6 @@
 """Mobile-first NBA Edge interface using reusable Streamlit components and shared styling."""
 import json
+import os
 from collections import Counter
 from datetime import datetime, timedelta
 import altair as alt
@@ -16,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v39"
+VERSION = "v44"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -233,7 +234,7 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
                 for s, change in learned.items():
                     block[s] *= 1 + change
                 for combo, keys in STATS.items():
-                    block[combo] = sum(block[k.upper()] for k in keys)
+                    block[combo] = sum(block[k.upper()] for k in keys) * r.get('line_fix', {}).get(combo, 1)
         rates = model.usage(team_hist, ids)
         for r in out[tid]:
             r['usage'] = rates.get(r['player']['id'])
@@ -269,10 +270,12 @@ def _load(event, today, with_defense=True, finished=None):
     if finished:  # grading a past game: nothing from that game or later may feed the projection
         hist, actual, sat = model.before_game(hist, players, finished)
     ranks, drawn, zones, zone_points = None, {}, {}, {}
+    recent_ranks, window = {}, 'season'
     try:
         with st.spinner('Loading what every team allows (about a minute the first time)'):
             table = shots.league(today.isoformat())
             ranks, drawn, zones = table['positions'], table.get('fta', {}), table.get('zones', {})
+            recent_ranks, window = table.get('positions_recent', {}), table.get('window', 'season')
             last_games = set()
             for tid in tids:
                 recent = {g['game']['id']: g['game']['date'] for games in hist.values() for g in games if g['team'].get('id') == tid}
@@ -291,7 +294,7 @@ def _load(event, today, with_defense=True, finished=None):
         game = {**game, **dict.fromkeys(odds_keys), **_pregame_odds().get(event['id'], {})}
     elif game.get('spread') is not None or game.get('total') is not None:
         _pregame_odds()[event['id']] = {k: game.get(k) for k in odds_keys}
-    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
+    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'recent_ranks': recent_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
             'day': today, 'season': season}
 
 
@@ -442,6 +445,7 @@ def _slate(events, today):
 
 
 def render(events, today, page):
+    _connect_store()
     st.markdown(CSS, unsafe_allow_html=True)
     if page == 'Settings':
         _settings(); return
@@ -838,12 +842,18 @@ def _minutes_card(ctx, r):
     math = ''
     if proj:
         math = '<br>'.join(f'{s}: {proj:.1f} min × {r["stats"][s] / proj:.2f} per min = <b>{r["stats"][s]:.1f}</b>' for s in ('PTS', 'REB', 'AST'))
+    free = ''
+    tries, rate = r['base'].get('fta') or 0, r['base'].get('ft_pct')
+    if tries and rate is not None and r['base']['minutes'] and proj:
+        tries *= proj / r['base']['minutes']
+        free = (f'<br><small>About {tries * rate:.1f} of those points are free throws: an average of {tries:.1f} tries at '
+                f'{100 * rate:.0f}%. Expected, not guaranteed.</small>')
     deeper = ''
     if r['starter'] and r['blow_minutes'] < proj and proj:
         deeper = (f'<br><small>If it turns into a rout: about {r["blow_minutes"]:.1f} min and '
                   f'{r["stats"]["PTS"] * r["blow_minutes"] / proj:.1f} PTS.</small>')
     _box(f'<b>Minutes</b><div class="g3" style="margin:6px 0">{tiles}</div><small style="color:{color}">{note}</small>{deeper}'
-         f'<div style="border-top:1px solid #223457;margin:8px 0 6px"></div><small>{math}</small>')
+         f'<div style="border-top:1px solid #223457;margin:8px 0 6px"></div><small>{math}</small>{free}')
 
 
 def _stat_tiles(r):
@@ -899,30 +909,49 @@ def _prop_compare(ctx, r):
 
 def _defense_card(ctx, r, team_id, opponent_code):
     """What tonight's opponent allows to his position. Green helps his over, red hurts it."""
-    letters = str(r['player'].get('exact') or r['player'].get('position') or '').upper()
-    group = 'C' if letters == 'C' else 'G' if 'G' in letters else 'F'
+    group = model.position_key(ctx.get('ranks'), r['player'].get('exact') or r['player'].get('position'))
     opponent = next((t for t in ctx['tids'] if t != team_id), None)
     found = (ctx.get('ranks') or {}).get(group, {}).get(opponent, {})
-    role = {'G': 'guards', 'F': 'forwards', 'C': 'centers'}[group]
+    role = model.ROLES[group]
     if not found:
         _box(f'<b>{_safe(opponent_code)} defense vs {role}</b><br><small>Not loaded yet. Tap refresh to try again.</small>')
         return
-    tiles = ''
-    for stat, (allowed, rank) in found.items():
-        label, color = (('Bad for over', RED), ('Neutral', AMBER), ('Good for over', GREEN))[model.matchup(rank) + 1]
-        move = 100 * ((r.get('defense_factors') or {}).get(stat, 1) - 1)
-        effect = 'No change' if abs(move) < .05 else f'Defense {move:+.1f}%'
-        tiles += (f'<div class="tile" style="border:2px solid {color}"><small>{stat} allowed</small><br><b style="font-size:1.2rem">{allowed:.1f}</b><br>'
-                  f'<small style="color:{color}"><b>#{rank} · {label}</b></small><br><small>{effect}</small></div>')
-    _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b><div class="g3" style="margin-top:6px">{tiles}</div>'
-         '<small>Per game over their last 10. Rank 1 is the toughest, 30 the softest. Yellow leaves the projection alone. '
-         'All matchup changes together are capped at 6%.</small>')
+
+    def place(rank):
+        if rank is None:
+            return '—'
+        color = (RED, AMBER, GREEN)[model.matchup(rank) + 1]
+        return f'<b style="color:{color}">#{rank}</b>'
+    season = ctx.get('window', 'season') == 'season'
+    recent = ctx.get('recent_ranks') or {}
+    body = []
+    for stat in ('PTS', 'REB', 'AST', '3PM', 'PRA', 'PR', 'PA', 'RA'):
+        if stat not in found:
+            continue
+        allowed, rank = found[stat]
+        label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
+        later = [recent.get(n, {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1] for n in ('L10', 'L5')]
+        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g</small>', place(rank), *map(place, later),
+                     f'<b style="color:{color}">{label}</b>'])
+    moves = [f'{s} {100 * (v - 1):+.1f}%' for s, v in (r.get('defense_factors') or {}).items() if s in MAIN[:3] and abs(v - 1) >= .0005]
+    _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b>'
+         + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5', 'Strength'], body)
+         + f'<small>Projection change from this: {", ".join(moves) or "none"}.<br>'
+         + ('Color and projection go by the season rank. ' if season else '*The full season would not load, so this goes by the last 10. ')
+         + 'Rank 1 is toughest, 30 softest.'
+         + (f' ESPN exact positions were not available, so this covers all {role}.' if group in ('G', 'F') else '') + '</small>')
 
 
-def _chance_box(r, stat, line, book):
+def _chance_box(ctx, r, stat, line, book):
     """Over and under chance for whatever line is in the box, next to the book's line when there is one."""
     if r['status'] in OUT:
         return
+    found = _defense_of(ctx, r)
+    if stat in found:
+        allowed, rank = found[stat]
+        label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
+        _box(f'Defense vs <b>{stat}</b> lines: <b style="color:{color}">{label} · #{rank}</b> '
+             f'<small>(allows {allowed:.1f} to {model.ROLES[model.position_key(ctx.get("ranks"), r["player"].get("exact") or r["player"].get("position"))]})</small>', f'border-color:{color}')
     projected = player.projection(r, stat)
     history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
     odds = model.over_chance(history, projected, line)
@@ -941,6 +970,16 @@ def _chance_box(r, stat, line, book):
     _box(f'<b>Chance at your line</b> <small>(model projects {projected:.1f})</small>'
          f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px">{tiles}</div>{standard}'
          '<br><small>An estimate from how much his games swing, not a proven win rate.</small>')
+    if stat not in STATS:
+        return
+    marks = _signals(ctx, r, stat)
+    listed = ''.join(f'<div style="padding:4px 0"><span style="color:{(RED, AMBER, GREEN)[v + 1]}">●</span> <b>{label}</b> '
+                     f'<small>{_safe(text)}</small></div>' for label, v, text in marks)
+    warning = picks.veto('Under' if projected <= line else 'Over', marks) or (
+        picks.veto('Under' if over < 50 else 'Over', marks))
+    if warning:
+        listed += f'<div style="padding-top:6px;color:{AMBER}"><b>{_safe(warning)}</b></div>'
+    _box(f'<b>Checks on this line</b>{listed}<small>Green helps the over, red helps the under, yellow is neutral.</small>')
 
 
 def _why(ctx, r):
@@ -1007,7 +1046,7 @@ def _player_detail(ctx, r):
         if played:
             mates.append((_name(mate), played))
     stat, chosen_line, line = player.hit_rates(r, ctx['season'], opponent, codes, lambda s: _book_line(event, _name(p), s), mates[:12],
-                                               chance=lambda s, line_, book: _chance_box(r, s, line_, book))
+                                               chance=lambda s, line_, book: _chance_box(ctx, r, s, line_, book))
     projected = player.projection(r, stat)
     st.markdown('#### Projection')
     games = b['splits']['Season']
@@ -1125,7 +1164,8 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
         offense, defense = (event['away_team'], event['home_team']) if idx == 0 else (event['home_team'], event['away_team'])
         st.markdown(f'**{offense} vs the {defense} defense**')
         table = []
-        for group, label in (('G', 'Guards'), ('F', 'Forwards'), ('C', 'Centers')):
+        spots = ('PG', 'SG', 'SF', 'PF', 'C') if 'SF' in ranks else ('G', 'F', 'C')
+        for group, label in ((g, model.ROLES[g].title()) for g in spots):
             for stat, (allowed, rank) in ranks.get(group, {}).get(opponent, {}).items():
                 grade = ('🔴 Tough', '🟡 Neutral', '🟢 Weak')[model.matchup(rank) + 1]
                 table.append({'Vs': label, 'Stat': stat, 'Allowed/game': round(allowed, 1), 'Rank': rank, 'Grade': grade})
@@ -1133,7 +1173,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
             st.dataframe(table, hide_index=True, width="stretch")
         else:
             st.info('No games found for this defense.')
-    st.caption('Rank 1 allows the least, 30 the most. From the box scores of each team\'s last 10 games.')
+    st.caption('Rank 1 allows the least, 30 the most. From this season\'s box scores.')
 
 
 def _volume(ctx, team_rows, full_rows):
@@ -1377,19 +1417,34 @@ def _save_picks(ctx, rows, stats):
             found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'],
                                    _tiers(ctx, r, parts), r.get('blowout', False) and r['starter'])
             record['score'], record['why_pick'] = found or (None, '')
+            if picks.veto(record['pick'], _signals(ctx, r, stat)):
+                record['pick'], record['score'] = 'No pick', None
     records = picks.merge(picks.load(), new)
     picks.save(picks.mark_best(records, ctx['day'].isoformat(), event['away_team']))
     return len(new)
 
 
-def _tiers(ctx, r, parts):
-    """Matchup color of each part of a stat against his position: 1 green, 0 yellow, -1 red."""
-    letters = str(_position(r) or '').upper()
-    group = 'C' if letters == 'C' else 'G' if 'G' in letters else 'F'
+def _defense_of(ctx, r):
+    """{line type: (allowed, rank)} for tonight's opponent against his position."""
+    group = model.position_key(ctx.get('ranks'), r['player'].get('exact') or r['player'].get('position'))
     team_id = (r['player'].get('team') or {}).get('id')
     opponent = next((t for t in ctx['tids'] if t != team_id), None)
-    found = (ctx.get('ranks') or {}).get(group, {}).get(opponent, {})
-    return [model.matchup(found[k.upper()][1]) for k in parts if k.upper() in found]
+    return (ctx.get('ranks') or {}).get(group, {}).get(opponent, {})
+
+
+def _tiers(ctx, r, parts):
+    """Matchup color for this line type: 1 green, 0 yellow, -1 red."""
+    found = _defense_of(ctx, r)
+    stat = next((name for name, keys in STATS.items() if keys == parts), None)
+    return [model.matchup(found[stat][1])] if stat in found else []
+
+
+def _signals(ctx, r, stat):
+    games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]
+    usual = sum(map(minutes, games)) / len(games) if games else 0
+    parts = STATS.get(stat, ())
+    return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
+                         r.get('blowout', False) and r['starter'])
 
 
 def _call(r):
@@ -1412,6 +1467,8 @@ def _picks_card(ctx, rows):
     day = ctx['day'].isoformat()
     saved = [r for r in picks.load().values() if r['date'] == day and r['away'] == event['away_team']]
     _html('<b>Best Picks</b>')
+    if picks.status()[0] == 'error':
+        st.warning(f'Picks are not reaching GitHub. {picks.status()[1]}')
     best = _best_rows(saved)
     if best:
         _box(best + '<small>Saved for the Results page. Chances are estimates, not proven.</small>')
@@ -1516,6 +1573,8 @@ def _record_table(records):
 
 
 def _record_section(day):
+    picks.load()
+    _store_box()
     records = picks.load()
     try:
         records = _grade_picks(records, day)
@@ -1556,7 +1615,7 @@ def _record_section(day):
     _box('<b>What the model has learned</b>' + _table(['Stat', 'Results', 'Correction'], learning)
          + '<small>If projections keep running high or low, this nudges them, never more than 5%.</small>')
     with st.expander('Back up or restore your record'):
-        st.caption('The server erases this record when the app reboots or updates. Download it first, then restore it after.')
+        st.caption('Only needed if automatic saving is off: the server erases its copy when the app reboots or updates.')
         st.download_button('Download my record', json.dumps(records), 'coreys_picks_record.json', 'application/json',
                            key='edge_record_down', width='stretch')
         upload = st.file_uploader('Restore a saved record', type=['json'], key='edge_record_up')
@@ -1571,8 +1630,38 @@ def _record_section(day):
             st.error('That file is not a saved record.')
 
 
+def _connect_store():
+    """Secrets first, then the environment. The key is never shown."""
+    def value(name, default=''):
+        try:
+            found = st.secrets.get(name)
+        except Exception:
+            found = None
+        return found or os.environ.get(name) or default
+    picks.configure(value('GITHUB_TOKEN'), value('GITHUB_REPO', 'corey2352/NBA-edge-'))
+
+
+def _store_box():
+    state, reason = picks.status()
+    if state == 'on':
+        _box(f'<b style="color:{GREEN}">✓ Your record saves automatically</b><br><small>It survives reboots and updates.</small>')
+    elif state == 'error':
+        _box(f'<b style="color:{RED}">Automatic saving is not working</b><br><small>{_safe(reason)} '
+             'Download your record below so nothing is lost.</small>')
+    else:
+        _box(f'<b style="color:{AMBER}">Automatic saving is off</b><br><small>Add GITHUB_TOKEN in Streamlit Secrets to turn it on. '
+             'Until then, download your record before any reboot or update.</small>')
+    if state != 'off' and st.button('Test automatic saving', key='edge_store_test', width='stretch'):
+        problem = picks.check()
+        if problem:
+            st.error(problem)
+        else:
+            st.success('It works. A test file was saved to GitHub.')
+
+
 def results(today):
     """Grade finished games. Uses ESPN only, so it works after a game leaves the odds schedule."""
+    _connect_store()
     st.markdown(CSS, unsafe_allow_html=True)
     _html('<div style="text-align:center"><b style="font-size:1.1rem">Past Results</b><br><small>Projection vs what really happened</small></div>')
     day = st.date_input('GAME DATE', value=today - timedelta(days=1), max_value=today, key='edge_grade_date')

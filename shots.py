@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from math import hypot
 import streamlit as st
+from core import STATS
 import data_edge as d
 
 ZONES = ("At rim", "Paint", "Mid-range", "Corner 3", "Above break 3")
@@ -60,6 +61,9 @@ def parse(payload):
     return out
 
 
+FIVE = ("PG", "SG", "SF", "PF", "C")
+
+
 def parse_players(payload):
     """[(position group, team id, {PTS, REB, AST})] for everyone who played, from the box score."""
     out = []
@@ -76,12 +80,17 @@ def parse_players(payload):
                     line = {k: float(stats[k]) for k in ("PTS", "REB", "AST")}
                 except (KeyError, ValueError):
                     continue
+                made = str(stats.get("3PT", "")).split("-")[0]
+                if made.isdigit():
+                    line["3PM"] = float(made)
+                who = str((row.get("athlete") or {}).get("id", ""))
+                line["id"], line["spot"] = int(who) if who.isdigit() else None, letters if letters in FIVE else None
                 if group and team:
                     out.append((group, team, line))
     return out
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=604800, show_spinner=False)
 def _summary(event_id):
     payload = d._fetch("ESPN", f"{d.ESPN_SITE}/summary", {"event": event_id})
     return parse(payload), parse_players(payload)
@@ -175,16 +184,41 @@ def _ranked(allowed, keys):
     return out
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
-def league(day: str):
-    """What every team has allowed over its last 10 games: by zone, by shot type and by position."""
-    found = _finished_games(day)
+def position_ranks(recent, data, last=None, spots=None):
+    """{G/F/C, plus PG/SG/SF/PF/C where exact positions are known: {team: {stat: (allowed per game, rank)}}}. Combos like PRA are ranked on their own total,
+    so one tough part (say rebounds) does not turn a soft-scoring matchup red."""
+    positions = {}
+    spots = spots or {}
+    everyone = [line for found in data.values() if found for _, _, line in found[1]]
+    where = lambda line: spots.get(line.get("id")) or line.get("spot")
+    # Exact spots are only used when nearly every player has one; a partial list would make defenses look soft.
+    exact = bool(everyone) and sum(where(line) is not None for line in everyone) >= .85 * len(everyone)
+    groups = [(g, lambda group, line, g=g: group == g) for g in ("G", "F", "C")]
+    if exact:
+        groups += [(spot, lambda group, line, spot=spot: where(line) == spot) for spot in FIVE]  # C is replaced
+    for team, ids in recent.items():
+        used = [i for i in ids if data.get(i)][:last]
+        if not used:
+            continue
+        for group, fits in groups:
+            rows = [line for i in used for g, other, line in data[i][1] if fits(g, line) and other != team]
+            if rows:
+                allowed = {k: sum(r[k] for r in rows) / len(used) for k in ("PTS", "REB", "AST")}
+                for combo, keys in STATS.items():
+                    allowed[combo] = sum(allowed[k.upper()] for k in keys)
+                if all("3PM" in r for r in rows):
+                    allowed["3PM"] = sum(r["3PM"] for r in rows) / len(used)
+                positions.setdefault(group, {})[team] = allowed
+    return {group: _ranked(teams, tuple(next(iter(teams.values())))) for group, teams in positions.items()}
+
+
+def _load_games(day, days_back):
+    """({team: [game ids, newest first]}, {game id: summary})"""
+    found = _finished_games(day, days_back)
     recent = {}
     for event_id, (stamp, teams) in sorted(found.items(), key=lambda kv: kv[1][0], reverse=True):
         for team in teams:
-            if len(recent.setdefault(team, [])) < 10:
-                recent[team].append(event_id)
-    wanted = sorted({i for ids in recent.values() for i in ids})
+            recent.setdefault(team, []).append(event_id)
 
     def one(i):
         try:
@@ -192,24 +226,38 @@ def league(day: str):
         except d.ProviderError:
             return i, None
     with ThreadPoolExecutor(max_workers=10) as pool:
-        data = dict(pool.map(one, wanted))
-    if not wanted or sum(v is None for v in data.values()) > len(wanted) * .1:
+        data = dict(pool.map(one, found))
+    if not found or sum(v is None for v in data.values()) > len(found) * .1:
         raise d.ProviderError("incomplete", "ESPN: recent games could not be loaded for defense ranks.")
-    zones, positions, fta = {}, {}, {}
+    return recent, data
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def league(day: str):
+    """What every team has allowed: by position over the season (plus last 10 and last 5),
+    by zone and shot type over the last 10."""
+    today = date.fromisoformat(day)
+    opening = date(today.year if today.month >= 10 else today.year - 1, 10, 15)
+    window = "season"
+    try:
+        recent, data = _load_games(day, max((today - opening).days, 24))
+    except d.ProviderError:
+        window = "last 10"  # the whole season would not load, so fall back to recent games
+        recent, data = _load_games(day, 24)
+    wanted = sorted({i for ids in recent.values() for i in ids[:10]})
+    spots = d.depth_positions(tuple(sorted(d.TEAM_BY_ID)))
+    zones, fta = {}, {}
     for team, ids in recent.items():
-        used = [i for i in ids if data.get(i)]
+        used = [i for i in ids if data.get(i)][:10]
         if not used:
             continue
         zones[team] = {z: sum(s[4] for i in used for s in data[i][0] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
                        for z in (*ZONES, *HOW)}
         fta[team] = sum(1 for i in used for s in data[i][0] if s[1] == team and s[2] == "FT") / len(used)
-        for group in ("G", "F", "C"):
-            rows = [line for i in used for g, other, line in data[i][1] if g == group and other != team]
-            if rows:
-                positions.setdefault(group, {})[team] = {k: sum(r[k] for r in rows) / len(used) for k in ("PTS", "REB", "AST")}
     return {"zones": _ranked(zones, (*ZONES, *HOW)),
-            "positions": {group: _ranked(teams, ("PTS", "REB", "AST")) for group, teams in positions.items()},
-            "fta": fta, "games": len(wanted)}
+            "positions": position_ranks(recent, data, None if window == "season" else 10, spots),
+            "positions_recent": {"L10": position_ranks(recent, data, 10, spots), "L5": position_ranks(recent, data, 5, spots)},
+            "window": window, "fta": fta, "games": len(wanted)}
 
 
 PLAY_KEYS = {"pts": "PTS", "reb": "REB", "ast": "AST", "fga": "FGA", "fgm": "FGM", "fta": "FTA", "fg3m": "3PM", "fg3a": "3PA"}

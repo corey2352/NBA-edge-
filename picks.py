@@ -1,9 +1,14 @@
 """The record of recommended props: saved before tip-off, graded after, and used to correct the model."""
+import base64
+import gzip
 import json
 import os
+import time
 from pathlib import Path
 
-VERSION = "v39"
+import requests
+
+VERSION = "v44"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -25,18 +30,167 @@ def clean(data):
     return out
 
 
-def load(path=None):
+def _read(path):
     try:
-        return clean(json.loads(Path(path or PATH).read_text()))
+        stamp = path.stat().st_mtime_ns
+        if _cache.get(path, (None,))[0] != stamp:
+            _cache[path] = (stamp, clean(json.loads(path.read_text())))
+        return dict(_cache[path][1])
     except (OSError, ValueError):
         return {}
 
 
-def save(records, path=None):
-    path = Path(path or PATH)
+def _write(records, path):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(records))
     os.replace(temp, path)
+    _cache.pop(path, None)
+
+
+def load(path=None):
+    if path is None:
+        sync()
+    return _read(Path(path or PATH))
+
+
+def save(records, path=None):
+    """Keeps a copy on the server and, when set up, sends the changed days to GitHub."""
+    target = Path(path or PATH)
+    before = _read(target)
+    _write(records, target)
+    if path is None and _remote["token"]:
+        changed = {r["date"] for k, r in records.items() if before.get(k) != r} | _remote["unsent"]
+        _push(changed)
+
+
+# ---- Automatic saving: one file per game date on a separate branch, so saving never restarts the app. ----
+BRANCH = "picks-data"
+FOLDER = "record"
+KEEP_DAYS = 45  # newest days loaded back into the app; older files stay on GitHub
+RETRY_AFTER = 300
+_cache = {}
+_remote = {"token": "", "repo": "", "synced": False, "tried": 0.0, "error": "", "unsent": set()}
+
+
+class RemoteError(Exception):
+    """Carries a plain reason only: never a web address or the token."""
+
+
+def configure(token, repo):
+    token, repo = str(token or "").strip(), str(repo or "").strip()
+    if (token, repo) != (_remote["token"], _remote["repo"]):
+        _remote.update(token=token, repo=repo, synced=False, tried=0.0, error="")
+
+
+def status():
+    """("off" | "on" | "error", reason)"""
+    if not _remote["token"]:
+        return "off", ""
+    return ("error", _remote["error"]) if _remote["error"] else ("on", "")
+
+
+def _call(method, path, raw=False, allow=(), **kwargs):
+    headers = {"Authorization": f"Bearer {_remote['token']}", "X-GitHub-Api-Version": "2022-11-28",
+               "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"}
+    try:
+        response = requests.request(method, f"https://api.github.com/repos/{_remote['repo']}{path}",
+                                    headers=headers, timeout=(4, 20), **kwargs)
+    except (requests.RequestException, UnicodeError, ValueError):
+        raise RemoteError("GitHub could not be reached, or the key was pasted with extra characters.") from None
+    if response.status_code in allow:
+        return None
+    if response.status_code == 401:
+        raise RemoteError("GitHub rejected the key. It may be mistyped or expired.")
+    if response.status_code == 403:
+        raise RemoteError("The key is not allowed to write. It needs Contents: Read and write.")
+    if response.status_code == 404:
+        raise RemoteError("GitHub could not find the project. Check the key has access to it.")
+    if not response.ok:
+        raise RemoteError(f"GitHub returned error {response.status_code}.")
+    return response.content if raw else response.json()
+
+
+def _listing():
+    """{date: sha} of saved days; empty before anything has been saved."""
+    found = _call("GET", f"/contents/{FOLDER}", params={"ref": BRANCH}, allow=(404,))
+    return {f["name"][:-8]: f["sha"] for f in found or [] if f["name"].endswith(".json.gz")}
+
+
+def _day(date):
+    data = _call("GET", f"/contents/{FOLDER}/{date}.json.gz", raw=True, params={"ref": BRANCH})
+    try:
+        return clean(json.loads(gzip.decompress(data)))
+    except (OSError, ValueError):
+        raise RemoteError(f"The saved file for {date} could not be read.") from None
+
+
+def _ensure_branch():
+    if _call("GET", f"/git/ref/heads/{BRANCH}", allow=(404,)):
+        return
+    main = _call("GET", "")["default_branch"]  # also proves the project is visible to this key
+    sha = _call("GET", f"/git/ref/heads/{main}")["object"]["sha"]
+    _call("POST", "/git/refs", json={"ref": f"refs/heads/{BRANCH}", "sha": sha}, allow=(422,))
+
+
+def sync(force=False):
+    """Bring the saved record back after a restart. Runs once, and again after a failure."""
+    if not _remote["token"] or (_remote["synced"] and not force):
+        return
+    if not force and time.time() - _remote["tried"] < RETRY_AFTER:
+        return
+    _remote["tried"] = time.time()
+    try:
+        _call("GET", "")
+        records = {}
+        for date in sorted(_listing())[-KEEP_DAYS:]:
+            records.update(_day(date))
+    except RemoteError as exc:
+        _remote["error"] = str(exc)
+        return
+    local = _read(PATH)
+    _write(merge(dict(records), local), PATH)
+    _remote.update(synced=True, error="", unsent={r["date"] for k, r in local.items() if records.get(k) != r})
+    if _remote["unsent"]:
+        _push(set(_remote["unsent"]))
+
+
+def _push(dates):
+    """Read what GitHub has for each day first, so a partial copy can never wipe out saved picks."""
+    if not dates:
+        return
+    _remote["unsent"] |= set(dates)
+    try:
+        _ensure_branch()
+        for date in sorted(dates):
+            saved = _listing().get(date)
+            day = _day(date) if saved else {}
+            merge(day, {k: r for k, r in _read(PATH).items() if r["date"] == date})
+            body = {"message": f"Picks record {date}", "branch": BRANCH,
+                    "content": base64.b64encode(gzip.compress(json.dumps(day).encode(), mtime=0)).decode()}
+            if saved:
+                body["sha"] = saved
+            _call("PUT", f"/contents/{FOLDER}/{date}.json.gz", json=body)
+            _remote["unsent"].discard(date)
+        _remote["error"] = ""
+    except RemoteError as exc:
+        _remote["error"] = str(exc)
+
+
+def check():
+    """Write a tiny file so setup can be confirmed right away. Returns "" or the reason it failed."""
+    try:
+        _ensure_branch()
+        found = _call("GET", "/contents/connection.txt", params={"ref": BRANCH}, allow=(404,))
+        body = {"message": "Connection test", "branch": BRANCH,
+                "content": base64.b64encode(f"checked {time.time():.0f}".encode()).decode()}
+        if found:
+            body["sha"] = found["sha"]
+        _call("PUT", "/contents/connection.txt", json=body)
+    except RemoteError as exc:
+        _remote["error"] = str(exc)
+        return str(exc)
+    sync(force=True)
+    return _remote["error"]
 
 
 def side(chance, blowout=False):
@@ -110,3 +264,37 @@ def mark_best(records, date, away):
             r["best"] = True
             taken.add(r["pid"])
     return records
+
+
+def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter):
+    """The checks behind a line, each +1 (helps the over), 0 or -1. games: newest first."""
+    defense = (sum(tiers) > 0) - (sum(tiers) < 0)
+    out = [("Defense", defense, ("Tough", "Neutral", "Soft")[defense + 1])]
+    change = minutes - season_minutes
+    out.append(("Minutes", 1 if change >= 1 else -1 if change <= -1.5 else 0, f"{minutes:.0f} projected vs {season_minutes:.0f} usual"))
+    if scoring and games:
+        def shooting(part):
+            tried = sum(g.get("fga") or 0 for g in part)
+            return 100 * sum(g.get("fgm") or 0 for g in part) / tried if tried else None
+        def shots(part):
+            return sum(g.get("fga") or 0 for g in part) / len(part)
+        recent, season = shooting(games[:5]), shooting(games)
+        if recent is not None and season is not None:
+            out.append(("FG%", 1 if recent - season >= 3 else -1 if season - recent >= 3 else 0,
+                        f"{recent:.0f}% last 5 vs {season:.0f}% season"))
+        recent, season = shots(games[:5]), shots(games)
+        out.append(("Shots", 1 if recent - season >= 1.5 else -1 if season - recent >= 1.5 else 0,
+                    f"{recent:.1f} a game last 5 vs {season:.1f} season"))
+    if blowout_starter:
+        out.append(("Blowout", -1, "could sit late"))
+    return out
+
+
+def veto(pick, marks):
+    """No under when the defense is soft and nothing else points down; no over when the reverse is true."""
+    values = [value for _, value, _ in marks]
+    if pick == "Under" and values[0] > 0 and min(values) >= 0:
+        return "Everything points up, so the under is not recommended."
+    if pick == "Over" and values[0] < 0 and max(values) <= 0:
+        return "Everything points down, so the over is not recommended."
+    return ""

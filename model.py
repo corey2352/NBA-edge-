@@ -55,6 +55,18 @@ def matchup(rank):
     return -1 if rank <= TOUGH_RANK else 1 if rank >= SOFT_RANK else 0
 
 
+ROLES = {"PG": "point guards", "SG": "shooting guards", "SF": "small forwards", "PF": "power forwards",
+         "C": "centers", "G": "guards", "F": "forwards"}
+
+
+def position_key(ranks, position):
+    """His exact spot when the defense table has it, otherwise guard, forward or center."""
+    letters = str(position or "").upper()
+    if letters in ("PG", "SG", "SF", "PF") and letters in (ranks or {}):
+        return letters
+    return "C" if letters == "C" else "G" if "G" in letters else "F"
+
+
 def by_color(factor, rank):
     """Yellow changes nothing, green can only raise, red can only lower."""
     tier = matchup(rank)
@@ -63,8 +75,7 @@ def by_color(factor, rank):
 
 def defense_factor(ranks, position, opponent, stat):
     """Opponent's allowance against the league, half weight, capped at 6%."""
-    letters = str(position).upper()
-    group = "C" if letters == "C" else "G" if "G" in letters else "F"
+    group = position_key(ranks, position)
     teams = (ranks or {}).get(group, {})
     if opponent not in teams:
         return 1.0
@@ -75,6 +86,21 @@ def defense_factor(ranks, position, opponent, stat):
     return by_color(max(.94, min(1.06, 1 + .5 * (allowed / average - 1))), rank)  # never past the matchup limit
 
 
+def line_fix(ranks, position, opponent, stats, factors):
+    """Combo lines follow the defense's own rank for that line type: a yellow PRA matchup leaves PRA alone,
+    even if rebounds alone are tough. Returns the multiplier to apply to each combo."""
+    group = position_key(ranks, position)
+    found = (ranks or {}).get(group, {}).get(opponent, {})
+    out = {}
+    for combo, keys in STATS.items():
+        before = sum(stats[k.upper()] for k in keys)
+        if len(keys) < 2 or combo not in found or not before:
+            continue
+        ratio = sum(stats[k.upper()] * factors[k.upper()] for k in keys) / before
+        out[combo] = by_color(ratio, found[combo][1]) / ratio
+    return out
+
+
 def adjust(rows, ranks, opponent, day):
     for r in rows:
         position = r["player"].get("exact") or r["player"].get("position")
@@ -83,6 +109,7 @@ def adjust(rows, ranks, opponent, day):
                    for s in ("PTS", "REB", "AST")}
         r["defense_factors"] = {s: defense_factor(ranks, position, opponent, s) for s in factors}
         r["rest_days"], r["pts_adjust"] = days, r["stats"]["PTS"] * (factors["PTS"] - 1)
+        r["line_fix"] = line_fix(ranks, position, opponent, r["stats"], r["defense_factors"])
         for block in [r["stats"], *r["scenarios"].values()]:
             for s in factors:
                 block[s] *= factors[s]

@@ -481,3 +481,108 @@ def test_best_picks_need_research_behind_them():
     records = {str(i): {**row, "pid": i // 2, "score": .9 - i / 100} for i in range(10)}
     picks.mark_best(records, "d", "a")
     assert [k for k, r in records.items() if r["best"]] == ["0", "2", "4"]
+
+
+def test_pra_is_ranked_on_its_own_total_not_dragged_down_by_one_part():
+    import shots
+    def game(team, pts, reb, ast):
+        return ([], [("F", 99, {"PTS": pts, "REB": reb, "AST": ast})])
+    recent = {1: ["a"], 2: ["b"], 3: ["c"]}
+    data = {"a": game(1, 30, 3, 5), "b": game(2, 20, 9, 5), "c": game(3, 10, 6, 5)}
+    ranks = shots.position_ranks(recent, data)["F"][1]
+    assert ranks["REB"][1] == 1 and ranks["PTS"][1] == 3
+    assert ranks["PRA"] == (38, 3)
+
+
+def test_combo_lines_follow_their_own_defense_rank():
+    import model
+    stats = {"PTS": 10.0, "REB": 8.0, "AST": 4.0}
+    factors = {"PTS": 1.0, "REB": .95, "AST": 1.0}
+    def fix(rank):
+        return model.line_fix({"F": {5: {"PRA": (30.0, rank)}}}, "SF", 5, stats, factors)["PRA"]
+    ratio = (10 + 8 * .95 + 4) / 22
+    assert abs(fix(18) * ratio - 1) < 1e-9  # yellow: PRA unchanged
+    assert fix(4) == 1  # red: keeps the cut
+    assert abs(fix(25) * ratio - 1) < 1e-9  # green never lowers
+
+
+def test_defense_splits_by_exact_position_only_when_nearly_everyone_has_one():
+    import model, shots
+    def line(who, pts):
+        return ("F", 99, {"PTS": pts, "REB": 1, "AST": 1, "id": who, "spot": None})
+    recent, data = {1: ["a"]}, {"a": ([], [line(7, 20), line(8, 10)])}
+    ranks = shots.position_ranks(recent, data, spots={7: "SF", 8: "PF"})
+    assert ranks["SF"][1]["PTS"][0] == 20 and ranks["PF"][1]["PTS"][0] == 10 and ranks["F"][1]["PTS"][0] == 30
+    assert "SF" not in shots.position_ranks(recent, data, spots={7: "SF"})
+    assert model.position_key(ranks, "SF") == "SF" and model.position_key({}, "SF") == "F"
+
+
+def test_no_under_when_everything_points_up():
+    import picks
+    games = [{"fga": 18, "fgm": 10}] * 5 + [{"fga": 14, "fgm": 6}] * 10
+    up = picks.signals([1], 34, 32, games, True, False)
+    assert [v for _, v, _ in up] == [1, 1, 1, 1]
+    assert picks.veto("Under", up) and not picks.veto("Over", up)
+    assert not picks.veto("Under", picks.signals([0], 34, 32, games, True, False))  # neutral defense: no veto
+    assert not picks.veto("Under", picks.signals([1], 28, 32, games, True, False))  # minutes down
+    cold = list(reversed(games))
+    down = picks.signals([-1], 28, 32, cold, True, True)
+    assert picks.veto("Over", down) and not picks.veto("Under", down)
+
+
+def test_record_saves_to_github_and_comes_back_after_a_restart(tmp_path, monkeypatch):
+    import base64, gzip, json
+    import picks
+    files, branches, calls = {}, {"main": "abc"}, []
+
+    class Reply:
+        def __init__(self, code, body=None, content=b""):
+            self.status_code, self.ok, self._body, self.content = code, code < 400, body, content
+        def json(self):
+            return self._body
+
+    def fake(method, url, headers=None, params=None, json=None, timeout=None):
+        calls.append((method, url))
+        assert headers["Authorization"] == "Bearer secret-key" and "secret-key" not in url
+        path = url.split("/repos/me/app", 1)[1]
+        if path == "":
+            return Reply(200, {"default_branch": "main"})
+        if path.startswith("/git/ref/heads/"):
+            name = path.rsplit("/", 1)[1]
+            return Reply(200, {"object": {"sha": branches[name]}}) if name in branches else Reply(404)
+        if path == "/git/refs":
+            branches["picks-data"] = json["sha"]
+            return Reply(201, {})
+        name = path[len("/contents/"):]
+        if method == "PUT":
+            assert json["branch"] == "picks-data" and (name not in files or json.get("sha") == "s")
+            files[name] = base64.b64decode(json["content"])
+            return Reply(200, {})
+        if name == "record":
+            found = [{"name": n.split("/")[1], "sha": "s"} for n in files if n.startswith("record/")]
+            return Reply(200, found) if found else Reply(404)
+        if name in files:
+            return Reply(200, {"sha": "s"}, files[name])
+        return Reply(404)
+
+    monkeypatch.setattr(picks.requests, "request", fake)
+    monkeypatch.setattr(picks, "PATH", tmp_path / "picks.json")
+    monkeypatch.setattr(picks, "_remote", {"token": "", "repo": "", "synced": False, "tried": 0.0, "error": "", "unsent": set()})
+    row = {"date": "2026-12-30", "game": "g", "away": "a", "home": "h", "pid": 1, "name": "n", "stat": "PTS", "line": 19.5,
+           "projection": 20.0, "raw": 20.0, "chance": .6, "pick": "Over"}
+    picks.configure("secret-key", "me/app")
+    assert picks.load() == {}
+    picks.save({"k": row})
+    assert picks.status() == ("on", "") and "picks-data" in branches
+    assert json.loads(gzip.decompress(files["record/2026-12-30.json.gz"])) == {"k": row}
+    (tmp_path / "picks.json").unlink()  # a restart erases the server copy
+    picks._remote.update(synced=False, tried=0.0)
+    assert picks.load() == {"k": row}
+    # a copy that is missing rows must not wipe them
+    (tmp_path / "picks.json").unlink()
+    picks.save({"j": {**row, "pid": 2}})
+    assert set(json.loads(gzip.decompress(files["record/2026-12-30.json.gz"]))) == {"k", "j"}
+    monkeypatch.setattr(picks.requests, "request", lambda *a, **k: Reply(401))
+    picks.save({"m": {**row, "pid": 3}})
+    state, reason = picks.status()
+    assert state == "error" and "secret-key" not in reason and "rejected" in reason
