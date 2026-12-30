@@ -407,6 +407,71 @@ def live_scores(day: str):
     return parse_scores(_fetch("ESPN", f"{ESPN_SITE}/scoreboard", {"dates": day.replace("-", "")}))
 
 
+def parse_finals(payload):
+    """Completed games on ESPN's scoreboard."""
+    out = []
+    for event in (payload or {}).get("events") or []:
+        for comp in event.get("competitions") or []:
+            sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
+            kind = ((comp.get("status") or event.get("status") or {}).get("type")) or {}
+            if "home" not in sides or "away" not in sides or not (kind.get("completed") or kind.get("state") == "post"):
+                continue
+            game = {"id": str(event.get("id"))}
+            for where, side in sides.items():
+                team = side.get("team") or {}
+                code = str(team.get("abbreviation", ""))
+                game[f"{where}_team"] = _team_name(team.get("displayName"))
+                game[f"{where}_team_abbreviation"] = FROM_ESPN.get(code, code)
+                game[f"{where}_score"] = str(side.get("score", ""))
+            out.append(game)
+    return out
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def final_games(day: str):
+    return parse_finals(_fetch("ESPN", f"{ESPN_SITE}/scoreboard", {"dates": day.replace("-", "")}))
+
+
+def parse_depth(payload) -> dict:
+    """{athlete id: PG/SG/SF/PF/C} from a depth chart, taking the spot where he ranks highest."""
+    best = {}
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        if not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            if key.lower() in ("pg", "sg", "sf", "pf", "c") and isinstance(value, dict) and isinstance(value.get("athletes"), list):
+                for index, entry in enumerate(value["athletes"]):
+                    athlete = entry.get("athlete") or entry
+                    found = str(athlete.get("id") or "") or str(athlete.get("$ref", "")).split("?")[0].rsplit("/", 1)[-1]
+                    if found.isdigit():
+                        rank = entry.get("rank") or index + 1
+                        if int(found) not in best or rank < best[int(found)][0]:
+                            best[int(found)] = (rank, key.upper())
+            else:
+                walk(value)
+    walk(payload)
+    return {pid: spot for pid, (_, spot) in best.items()}
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def depth_positions(team_ids: tuple) -> dict:
+    """Exact positions where ESPN publishes a depth chart. Missing teams are simply left out."""
+    out = {}
+    for team_id in team_ids:
+        team = TEAM_BY_ID.get(int(team_id))
+        if not team:
+            continue
+        code = ESPN_ABBR.get(team["abbreviation"], team["abbreviation"]).lower()
+        try:
+            out.update(parse_depth(_fetch("ESPN", f"{ESPN_SITE}/teams/{code}/depthcharts")))
+        except Exception:  # a label only; it must never stop the game from loading
+            pass
+    return out
+
+
 def parse_pace(payload):
     """Possessions per team in one game (FGA - offensive rebounds + turnovers + 0.44*FTA), or None."""
     teams_box = ((payload or {}).get("boxscore") or {}).get("teams") or []

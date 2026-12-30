@@ -224,6 +224,17 @@ def rotation_minutes(raw, vacated, caps):
     return result
 
 
+def recent_share(players, logs, n=10):
+    """{player id: share of his team's last n games he played in}. 1 when dates are unknown."""
+    def dates(p):
+        team = (p.get('team') or {}).get('id')
+        return {g['game']['date'] for g in logs.get(p['id'], [])
+                if (g.get('game') or {}).get('date') and (g.get('team') or {}).get('id') == team and minutes(g) > 0}
+    mine = {p['id']: dates(p) for p in players}
+    last = sorted(set().union(*mine.values()), reverse=True)[:n] if mine else []
+    return {pid: len(d.intersection(last)) / len(last) if last else 1.0 for pid, d in mine.items()}
+
+
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None, blend=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
@@ -231,11 +242,14 @@ def project_team(players, logs, statuses=None, restrictions=None, defense=None, 
     active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}
-    normal = rotation_minutes(raw, sum(bases[p['id']]['minutes'] for p in players if statuses.get(p['id']) == 'out'), caps)
+    # A teammate who has already been missing is already reflected in recent numbers, so only the share
+    # of recent games he played in is treated as newly vacated.
+    fresh = recent_share(players, logs)
+    normal = rotation_minutes(raw, sum(bases[p['id']]['minutes'] * fresh[p['id']] for p in players if statuses.get(p['id']) == 'out'), caps)
     rank = sorted(active, key=lambda p: bases[p['id']]['minutes'], reverse=True)
     starters = {p['id'] for p in rank[:5] if bases[p['id']]['n']}
     missing = [p['id'] for p in players if statuses.get(p['id']) == 'out']
-    missing_pool = {s: sum(bases[k]['rates'][s] * bases[k]['minutes'] for k in missing) * .35 for s in BASE_STATS}
+    missing_pool = {s: 0.0 for s in BASE_STATS}  # extra minutes already carry the extra production
     # Distribute only a conservative share, weighted by each active player's historical role/minutes.
     denom = sum(bases[k]['minutes'] for k in normal) or 1
     blow_raw = {k: max(0.0, m - (5.0 if k in starters else -2.0)) for k, m in normal.items()}

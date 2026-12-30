@@ -210,3 +210,64 @@ def league(day: str):
     return {"zones": _ranked(zones, (*ZONES, *HOW)),
             "positions": {group: _ranked(teams, ("PTS", "REB", "AST")) for group, teams in positions.items()},
             "fta": fta, "games": len(wanted)}
+
+
+PLAY_KEYS = {"pts": "PTS", "reb": "REB", "ast": "AST", "fga": "FGA", "fgm": "FGM", "fta": "FTA", "fg3m": "3PM", "fg3a": "3PA"}
+PERIODS = {"1Q": (1,), "1H": (1, 2), "2H": (3, 4), "4Q": (4,)}
+
+
+def parse_periods(payload):
+    """{athlete id: {period: stats}} counted from play-by-play."""
+    out = {}
+    for play in (payload or {}).get("plays") or []:
+        period = (play.get("period") or {}).get("number")
+        people = []
+        for p in play.get("participants") or []:
+            found = str((p.get("athlete") or {}).get("id", ""))
+            people.append(int(found) if found.isdigit() else None)
+        if not period or not people or people[0] is None:
+            continue
+        def add(who, key, amount=1):
+            line = out.setdefault(who, {}).setdefault(int(period), {})
+            line[key] = line.get(key, 0) + amount
+        kind = str((play.get("type") or {}).get("text", "")).lower()
+        points, made = play.get("pointsAttempted"), bool(play.get("scoringPlay"))
+        if play.get("shootingPlay") and points in (1, 2, 3):
+            if made:
+                add(people[0], "PTS", points)
+            if points == 1:
+                add(people[0], "FTA")
+            else:
+                add(people[0], "FGA")
+                if made:
+                    add(people[0], "FGM")
+                    if len(people) > 1 and people[1] is not None and "assist" in str(play.get("text", "")).lower():
+                        add(people[1], "AST")
+                if points == 3:
+                    add(people[0], "3PA")
+                    if made:
+                        add(people[0], "3PM")
+        elif "rebound" in kind:
+            add(people[0], "REB")
+    return out
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _periods(event_id):
+    return parse_periods(d._fetch("ESPN", f"{d.ESPN_SITE}/summary", {"event": event_id}))
+
+
+def period_values(player_id, logs, span, keys):
+    """{game id: total of `keys` in that part of the game}. A game is kept only when the play-by-play
+    adds up to his box score, so a misread feed is left out instead of shown wrong."""
+    def one(g):
+        try:
+            mine = _periods(g["game"]["id"]).get(player_id, {})
+        except d.ProviderError:
+            return None
+        for key in keys:
+            if sum(line.get(PLAY_KEYS[key], 0) for line in mine.values()) != (g.get(key) or 0):
+                return None
+        return g["game"]["id"], sum(mine.get(q, {}).get(PLAY_KEYS[key], 0) for q in PERIODS[span] for key in keys)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return dict(x for x in pool.map(one, logs) if x)

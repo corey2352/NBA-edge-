@@ -8,17 +8,21 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v26"
+VERSION = "v35"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
-CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN"]
+CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN", "FGA", "FGM", "3PA", "FTA", "STL", "BLK", "TO"]
+PART_STATS = ("PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "FGA", "FGM", "3PA", "FTA")
+FIELDS = {"3PM": "fg3m", "FGA": "fga", "FGM": "fgm", "3PA": "fg3a", "FTA": "fta", "STL": "stl", "BLK": "blk", "TO": "tov"}
 SPANS = {"L5": 5, "L10": 10, "L15": 15, "L20": 20, "Season": None}
 
 
 def value(g, stat):
     if stat == "MIN":
         return minutes(g)
-    if stat == "3PM":
-        return g.get("fg3m") or 0
+    if "part" in g:  # one quarter or half
+        return g["part"]
+    if stat in FIELDS:
+        return g.get(FIELDS[stat]) or 0
     return sum(g[k] for k in STATS[stat])
 
 
@@ -60,61 +64,115 @@ def opponent_of(g, names):
     return ("" if home else "@") + str(names.get(other, ""))
 
 
+def game_card_html(g, names, key):
+    """What opens when a bar is tapped. The browser closes it when you tap anywhere else."""
+    made, tried = g.get("fgm") or 0, g.get("fga") or 0
+    cells = [("MIN", f"{minutes(g):.0f}"), ("FG", f"{made:.0f}-{tried:.0f}"), ("FG%", f"{100 * made / tried:.0f}%" if tried else "—"),
+             ("PTS", f'{g.get("pts", 0):.0f}'), ("REB", f'{g.get("reb", 0):.0f}'), ("AST", f'{g.get("ast", 0):.0f}'),
+             ("3PT", f'{g.get("fg3m") or 0:.0f}-{g.get("fg3a") or 0:.0f}'), ("FT", f'{g.get("ftm") or 0:.0f}-{g.get("fta") or 0:.0f}'),
+             ("STL", f'{g.get("stl") or 0:.0f}'), ("BLK", f'{g.get("blk") or 0:.0f}'), ("TO", f'{g.get("tov") or 0:.0f}'),
+             ("PF", "—" if g.get("pf") is None else f'{g["pf"]:.0f}')]
+    grid = "".join(f'<div style="background:#17274a;border-radius:9px;padding:6px;text-align:center">'
+                   f'<small style="color:#8fa3c4">{k}</small><br><b>{v}</b></div>' for k, v in cells)
+    return (f'<div popover id="{key}" class="gamepop"><b>{escape(g["game"]["date"][5:].replace("-", "/"))} '
+            f'{escape(opponent_of(g, names))}</b>'
+            f'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px">{grid}</div>'
+            f'<button type="button" popovertarget="{key}" popovertargetaction="hide" style="width:100%;margin-top:8px;padding:9px;'
+            'border-radius:9px;border:0;background:#5b30d6;color:#fff">Close</button></div>')
+
+
 def bar_chart(games, stat, line, names):
-    """games are oldest first."""
+    """games are oldest first. Tap a bar for that game's box score."""
     values = [value(g, stat) for g in games]
     top = max(values + [line, 1]) * 1.15
-    bars = ""
+    bars = cards_html = ""
     for g, v in zip(games, values):
         color = "linear-gradient(#1fd69a,#0e8f63)" if v > line else "linear-gradient(#ff5a5a,#b83232)"
-        bars += ('<div style="flex:1;min-width:34px;display:flex;flex-direction:column;align-items:center">'
-                 '<div style="height:170px;width:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">'
-                 f'<div style="font-size:.75rem;color:{"#2ee6a0" if v > line else "#ff6b6b"}">{v:g}</div>'
-                 f'<div class="bar" style="height:{150 * v / top:.0f}px;width:86%;background:{color};border-radius:6px 6px 0 0"></div></div>'
-                 f'<div style="font-size:.62rem;color:#8fa3c4;text-align:center;line-height:1.2;padding-top:3px">{g["game"]["date"][5:].replace("-", "/")}'
-                 f'<br>{escape(opponent_of(g, names))}</div></div>')
+        key = f'gm-{g["game"].get("id", g["game"]["date"])}'
+        cards_html += game_card_html(g, names, key)
+        bars += (f'<button type="button" popovertarget="{key}" class="barbtn">'
+                 '<span style="height:170px;width:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">'
+                 f'<span style="font-size:.75rem;color:{"#2ee6a0" if v > line else "#ff6b6b"}">{v:g}</span>'
+                 f'<span class="bar" style="display:block;height:{150 * v / top:.0f}px;width:86%;background:{color};border-radius:6px 6px 0 0"></span></span>'
+                 f'<span style="font-size:.62rem;color:#8fa3c4;line-height:1.2;padding-top:3px">{g["game"]["date"][5:].replace("-", "/")}'
+                 f'<br>{escape(opponent_of(g, names))}</span></button>')
     # The dashed line sits on the same 150px scale as the bars, which end 170px from the top of each column.
     mark = 170 - 150 * line / top
     return ('<div style="overflow-x:auto;background:#0b1426;border:1px solid #223457;border-radius:14px;padding:8px 4px">'
             f'<div style="position:relative;display:flex;gap:3px;min-width:{37 * len(games)}px">{bars}'
-            f'<div style="position:absolute;left:0;right:0;top:{mark:.0f}px;border-top:2px dashed #cbd5e1"></div></div></div>')
+            f'<div style="position:absolute;left:0;right:0;top:{mark:.0f}px;border-top:2px dashed #cbd5e1;pointer-events:none"></div></div></div>'
+            + cards_html)
 
 
-def hit_rates(r, season, opponent, names, book_line=None):
-    """Draws the stat tabs, line selector, hit rate tiles and chart. Returns (stat, line, book line)."""
+def hit_rates(r, season, opponent, names, book_line=None, mates=()):
+    """Stat tabs, line, filters, hit rates and chart. Returns (stat, full-game line, book line).
+    mates: [(name, ids of games that teammate played)] for the with/without filter."""
     pid = r["player"]["id"]
     current = with_rest([g for g in r["base"]["splits"]["Season"] if minutes(g) > 0])
     stat = st.segmented_control("Stat", CHOICES, default="PTS", key="edge_stat", label_visibility="collapsed") or "PTS"
-    projected = projection(r, stat)
+    keys = [FIELDS[stat]] if stat in FIELDS else list(STATS.get(stat, ()))
+    part = "Game"
+    if stat in PART_STATS:
+        part = st.segmented_control("Part of game", ["Game", *shots.PERIODS], default="Game", key="edge_part") or "Game"
+    whole = part == "Game"
     st.segmented_control("Line source", list(SOURCES), default="Sportsbooks", key="edge_source")
     book, note = (None, "Sportsbooks do not offer a line for this stat here.")
-    if book_line:
+    if not whole:
+        note = "Lines for quarters and halves are not loaded."
+    elif book_line:
         book, note = book_line(stat)
-    average = [value(g, stat) for g in current[:10]]
-    start = float(book) if book is not None else int(sum(average) / len(average) if average else 0) + .5
-    line = st.number_input("LINE (tap − or + to change)", min_value=0.0, value=start, step=1.0, format="%.1f",
-                           key=f"edge_line_{pid}_{stat}_{st.session_state.get('edge_source')}_{book}")
-    st.caption(note if book is not None else f"{note} The starting number is from his last 10 games, NOT a sportsbook line.")
 
-    with st.expander("Filters: home/away, days of rest, last season"):
-        venue = st.segmented_control("Venue", ["All", "Home", "Away"], default="All", key="edge_venue") or "All"
+    try:
+        previous = with_rest([g for g in logs((pid,), season - 1).get(pid, []) if minutes(g) > 0])
+    except ProviderError:
+        previous = []
+        st.caption("Last season's games could not be loaded.")
+    with st.expander("Filters", expanded=True):
+        which = st.segmented_control("Season", ["This season", "Last season", "Both"], default="This season", key="edge_season") or "This season"
+        venue = st.segmented_control("Home or away", ["All", "Home", "Away"], default="All", key="edge_venue") or "All"
         rest = st.segmented_control("Days of rest", ["Any", "0", "1", "2+"], default="Any", key="edge_rest") or "Any"
-        use_previous = st.toggle("Include last season in H2H", value=True, key="edge_prev")
-    previous = []
-    if use_previous:
-        try:
-            previous = with_rest([g for g in logs((pid,), season - 1).get(pid, []) if minutes(g) > 0])
-        except ProviderError:
-            st.caption("Last season's games could not be loaded, so H2H shows this season only.")
+        least = st.segmented_control("Minutes played", ["Any", "15+", "25+", "30+"], default="Any", key="edge_least") or "Any"
+        opponents = sorted({opponent_of(g, names).lstrip("@") for g in current + previous} - {""})
+        against = st.selectbox("Opponent", ["All opponents", *opponents], key="edge_against")
+        options = {"Any lineup": None}
+        for name, played in mates:
+            options[f"With {name}"] = (played, True)
+            options[f"Without {name}"] = (played, False)
+        lineup = options[st.selectbox("Teammate", list(options), key=f"edge_mate_{(r['player'].get('team') or {}).get('id')}")]
 
     def keep(g):
         home = g["game"]["home_team_id"] == g["team"]["id"]
         days = g["rest"]
-        return (venue == "All" or home == (venue == "Home")) and (
-            rest == "Any" or (days is not None and (days >= 2 if rest == "2+" else days == int(rest))))
+        if lineup:
+            played, wanted = lineup
+            # only games for this team and this season can be compared
+            if g["team"].get("id") != (r["player"].get("team") or {}).get("id") or g not in current or (g["game"]["id"] in played) != wanted:
+                return False
+        return ((venue == "All" or home == (venue == "Home"))
+                and (rest == "Any" or (days is not None and (days >= 2 if rest == "2+" else days == int(rest))))
+                and (least == "Any" or minutes(g) >= int(least[:-1]))
+                and (against == "All opponents" or opponent_of(g, names).lstrip("@") == against))
 
-    pool = [g for g in current if keep(g)]
+    base = {"This season": current, "Last season": previous, "Both": current + previous}[which]
+    pool = [g for g in base if keep(g)]
     h2h = [g for g in current + previous if keep(g) and opponent in (g["game"]["home_team_id"], g["game"]["visitor_team_id"])]
+    if not whole:
+        wanted = {g["game"]["id"]: g for g in pool[:30] + h2h[:10]}
+        with st.spinner(f"Reading {part} play-by-play"):
+            found = shots.period_values(pid, list(wanted.values()), part, keys)
+        def cut(games):
+            return [{**g, "part": found[g["game"]["id"]]} for g in games if g["game"]["id"] in found]
+        skipped = len(wanted) - len(found)
+        pool, h2h = cut(pool[:30]), cut(h2h[:10])
+        st.caption(f"{part} numbers come from play-by-play, newest 30 games at most."
+                   + (f" {skipped} game(s) left out because they did not match the box score." if skipped else ""))
+
+    average = [value(g, stat) for g in pool[:10]]
+    start = float(book) if book is not None else int(sum(average) / len(average) if average else 0) + .5
+    line = st.number_input("LINE (tap − or + to change)", min_value=0.0, value=start, step=1.0, format="%.1f",
+                           key=f"edge_line_{pid}_{stat}_{part}_{st.session_state.get('edge_source')}_{book}")
+    st.caption(note if book is not None else f"{note} The starting number is from his last 10 games, NOT a sportsbook line.")
+
     spans = [(label, pool[:n]) for label, n in SPANS.items()] + [("H2H", h2h)]
     tiles = ""
     for label, games in spans:
@@ -126,17 +184,22 @@ def hit_rates(r, season, opponent, names, book_line=None):
                   f'<br><small>Avg {mean} · {len(values)}G</small></div>')
     st.markdown(f'<div class="g3">{tiles}</div>', unsafe_allow_html=True)
 
-    span = st.segmented_control("Chart games", [*SPANS, "H2H"], default="L10", key="edge_span") or "L10"
+    span = st.segmented_control("Chart games", [*SPANS, "H2H"], default="L5", key="edge_span") or "L5"
     shown = dict(spans)[span][:30]
     if shown:
         st.markdown(bar_chart(list(reversed(shown)), stat, line, names), unsafe_allow_html=True)
-        keys = (("MIN", minutes), ("FGA", lambda g: g.get("fga") or 0), ("3PA", lambda g: g.get("fg3a") or 0),
-                ("FTA", lambda g: g.get("fta") or 0), ("REB", lambda g: g["reb"]), ("AST", lambda g: g["ast"]))
-        cells = "".join(f'<div class="tile"><small>{k}</small><br><b>{sum(map(f, shown)) / len(shown):.1f}</b></div>' for k, f in keys)
+        st.caption("Tap a bar to see that game.")
+        support = (("MIN", minutes), ("FGA", lambda g: g.get("fga") or 0), ("3PA", lambda g: g.get("fg3a") or 0),
+                   ("FTA", lambda g: g.get("fta") or 0), ("REB", lambda g: g["reb"]), ("AST", lambda g: g["ast"]))
+        cells = "".join(f'<div class="tile"><small>{k}</small><br><b>{sum(map(f, shown)) / len(shown):.1f}</b></div>' for k, f in support)
         st.caption(f"Supporting stats, average of the {len(shown)} games charted")
         st.markdown(f'<div class="g3">{cells}</div>', unsafe_allow_html=True)
     else:
-        st.info("No games match this choice.")
+        st.info("No games match these filters.")
+    if not whole:
+        everything = [value(g, stat) for g in current[:10]]
+        full = int(sum(everything) / len(everything) if everything else 0) + .5
+        return stat, full, None
     return stat, line, book
 
 

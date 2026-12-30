@@ -326,3 +326,100 @@ def test_live_scores_are_read_from_the_scoreboard():
     found = data_edge.parse_scores({"events": [event("in", "1:06 - 4th")]})
     assert found[("Orlando Magic", "Charlotte Hornets")] == {"state": "in", "clock": "1:06 - 4th", "away": "77", "home": "97"}
     assert data_edge.parse_scores({"events": [event("pre", "7:00 PM")]}) == {}
+
+
+def test_grading_a_past_game_only_uses_earlier_games():
+    import data_edge, model
+    side = lambda where, name, code: {"homeAway": where, "score": "90", "team": {"displayName": name, "abbreviation": code}}
+    board = {"events": [{"id": 7, "competitions": [{"status": {"type": {"completed": True, "state": "post"}},
+             "competitors": [side("home", "Charlotte Hornets", "CHA"), side("away", "Orlando Magic", "ORL")]}]}]}
+    assert data_edge.parse_finals(board)[0]["away_team"] == "Orlando Magic"
+    def game(n):
+        return {"min": "30", "pts": 10, "team": {"id": 1}, "game": {"id": str(n), "date": f"2026-12-{n:02d}"}}
+    players = [{"id": i, "team": {"id": 1}} for i in (1, 2, 3)]
+    logs = {1: [game(n) for n in (9, 7, 6, 5)], 2: [game(n) for n in (6, 5)], 3: [game(n) for n in (7, 3)]}
+    history, actual, statuses = model.before_game(logs, players, "7")
+    assert set(actual) == {1, 3} and [g["game"]["id"] for g in history[1]] == ["6", "5"]
+    assert statuses == {2: "out", 3: "returning"}
+
+
+def test_long_absences_are_not_counted_twice_and_boosts_are_capped():
+    import engine, model
+    def game(n, pts=25):
+        return {"min": "34", "pts": pts, "reb": 6, "ast": 4, "fga": 18, "fta": 6,
+                "team": {"id": 1}, "game": {"id": str(n), "date": f"2026-12-{n:02d}"}}
+    players = [{"id": i, "position": "F", "team": {"id": 1}} for i in (1, 2)]
+    logs = {1: [game(n) for n in range(20, 0, -1)], 2: [game(n, 20) for n in range(5, 0, -1)]}
+    rows = engine.project_team(players, logs, {2: "out"})
+    assert abs(rows[0]["minutes"] - 34) < .01 and abs(rows[0]["stats"]["PTS"] - 25) < .5
+    block = {"PTS": 30.0, "REB": 6.0, "AST": 4.0}
+    row = {"player": players[0], "stats": dict(block), "scenarios": {"normal": dict(block)}}
+    model.limit_matchup([row], {1: {"PTS": 25.0, "REB": 6.0, "AST": 4.0}})
+    assert abs(row["stats"]["PTS"] - 26.5) < .01
+    chance, low, high = model.over_chance([20, 30] * 10, 25, 24.5)
+    assert .4 < chance < .6 and low == 20 and high == 30
+    assert model.over_chance([20] * 3, 20, 19.5) is None
+
+
+def test_short_games_are_explained_from_the_box_score():
+    import model
+    past = [{"min": "36", "fga": 18, "fgm": 9, "fta": 6}] * 10
+    kinds = lambda line, margin: [k for k, _ in model.under_reasons(line, past, 36, margin)]
+    assert kinds({"min": "26", "fga": 13, "fgm": 3, "fta": 5, "pf": 2}, 25) == ["Blowout", "Cold shooting"]
+    assert kinds({"min": "24", "fga": 12, "fgm": 6, "fta": 5, "pf": 5}, 3)[0] == "Foul trouble"
+    assert kinds({"min": "36", "fga": 18, "fgm": 9, "fta": 6, "pf": 1}, 3) == ["Normal swing"]
+
+
+def test_cold_night_history():
+    import model
+    def game(n, fgm):
+        return {"min": "33", "pts": 2 * fgm, "fga": 16, "fgm": fgm, "game": {"date": f"2026-12-{n:02d}"}}
+    games = [game(n, 4 if n % 4 == 0 else 9) for n in range(20, 0, -1)]
+    found = model.cold_nights(games)
+    assert found["all"] == (5, 20) and found["points"] == 8 and found["back_to_back"] == (5, 19)
+    assert model.cold_nights(games[:6]) is None
+
+
+def test_shots_with_and_without_a_teammate():
+    import model
+    def game(n, fga, fgm):
+        return {"min": "30", "pts": 2 * fgm, "fga": fga, "fgm": fgm, "game": {"id": str(n)}}
+    mine = [game(1, 20, 10), game(2, 20, 8), game(3, 14, 7), game(4, 14, 7)]
+    with_him, without = model.shots_without(mine, [game(3, 1, 0), game(4, 1, 0)])
+    assert with_him["fga"] == 14 and without["fga"] == 20 and without["fgm"] == 9 and without["pct"] == 45
+    assert model.shot_line([]) is None
+
+
+def test_depth_chart_gives_exact_positions():
+    import data_edge
+    ref = "http://x/seasons/2027/athletes/8?lang=en"
+    payload = {"depthchart": [{"positions": {
+        "pg": {"athletes": [{"id": "5"}, {"id": "7"}]},
+        "sg": {"athletes": [{"id": "7"}, {"rank": 2, "athlete": {"$ref": ref}}]}}}]}
+    assert data_edge.parse_depth(payload) == {5: "PG", 7: "SG", 8: "SG"}
+    assert data_edge.parse_depth({}) == {}
+
+
+def test_quarter_stats_come_from_plays_and_must_match_the_box_score():
+    import shots
+    def play(q, points=None, made=True, who=(1,), kind="Jump Shot", text="makes"):
+        return {"period": {"number": q}, "type": {"text": kind}, "text": text, "shootingPlay": points is not None,
+                "pointsAttempted": points, "scoringPlay": made, "participants": [{"athlete": {"id": str(i)}} for i in who]}
+    found = shots.parse_periods({"plays": [play(1, 3), play(4, 1), play(2, 2, who=(2, 1), text="makes (A assists)"),
+                                           play(3, kind="Defensive Rebound", made=False)]})
+    assert found[1] == {1: {"PTS": 3, "FGA": 1, "FGM": 1, "3PA": 1, "3PM": 1}, 4: {"PTS": 1, "FTA": 1}, 2: {"AST": 1}, 3: {"REB": 1}}
+
+
+def test_every_part_of_game_stat_can_be_counted():
+    import player, shots
+    from core import STATS
+    for stat in player.PART_STATS:
+        keys = [player.FIELDS[stat]] if stat in player.FIELDS else STATS[stat]
+        assert all(k in shots.PLAY_KEYS for k in keys), stat
+
+def test_quarter_filter_keeps_only_games_that_match_the_box_score(monkeypatch):
+    import shots
+    monkeypatch.setattr(shots, "_periods", lambda event: {7: {1: {"PTS": 6}, 3: {"PTS": 4}}})
+    logs = [{"pts": 10, "game": {"id": "a"}}, {"pts": 12, "game": {"id": "b"}}]
+    assert shots.period_values(7, logs, "1H", ["pts"]) == {"a": 6}
+    assert shots.period_values(7, logs, "2H", ["pts"]) == {"a": 4}

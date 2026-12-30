@@ -13,7 +13,7 @@ import slip
 from core import CT, parse_games, normalize_nba_game
 from data_edge import games_for_date, clear_provider_cache, ProviderError
 
-VERSION = "v26"
+VERSION = "v35"
 st._config.set_option("theme.base", "dark")
 st._config.set_option("theme.primaryColor", "#7c5cff")
 st._config.set_option("theme.backgroundColor", "#050b18")
@@ -121,6 +121,8 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
                 if st.button(name, key=f"menu_{name}", icon=f":material/{icon}:", width="stretch",
                              type="primary" if name == page else "secondary"):
                     st.session_state.edge_nav = name
+                    if name == "Today":
+                        st.session_state.edge_open_game = False
                     st.session_state.edge_nav_n = st.session_state.get("edge_nav_n", 0) + 1
                     st.rerun()
             if st.button("Lock app", key="menu_lock", icon=":material/lock:", width="stretch"):
@@ -131,6 +133,8 @@ today = datetime.now(CT).date()
 if page == "Slip checker":
     st.markdown(edge_ui.CSS, unsafe_allow_html=True)
     slip.render(today)
+elif page == "Results":
+    edge_ui.results(today)
 elif page == "Settings":
     edge_ui.render([], today, page)
 else:
@@ -153,7 +157,7 @@ else:
                 schedule_rows = games_for_date(day.isoformat())
             schedule_events = [x for x in (normalize_nba_game(row) for row in schedule_rows) if x]
             if not schedule_events:
-                st.info("The Odds API lists no NBA games for this date. It only lists upcoming and live games.")
+                st.info("The Odds API lists no NBA games for this date. It only lists upcoming and live games. To grade finished games, open ☰ → Results.")
         except ProviderError as exc:
             st.error(f"NBA schedule unavailable. {exc}")
 

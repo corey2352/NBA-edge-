@@ -189,11 +189,15 @@ def teammate_out(rows, logs, team_ids, out):
             found_list = [f for f in (with_without(logs, team_ids, pid, [o]) for o in out) if f]
         if not found_list:
             continue
+        # Recent games already played without them need no second bump.
+        recent = [g["game"]["id"] for g in logs.get(pid, []) if minutes(g) > 0][:10]
+        theirs = {g["game"]["id"] for o in out for g in logs.get(o, []) if minutes(g) > 0}
+        unseen = sum(g in theirs for g in recent) / len(recent) if recent else 1.0
         for stat in ("PTS", "REB", "AST"):
             key = stat.lower()
             # small samples are pulled toward "no change"
             change = mean(f["games"] / (f["games"] + 8) * (f["without_rate"][key] - f["with_rate"][key])
-                          for f in found_list) * r["minutes"]
+                          for f in found_list) * r["minutes"] * unseen
             old = r["stats"][stat]
             new = max(0.0, old - r["adjustments"][stat]["injury_proxy"] + change)
             r["out_effect"][stat] = change
@@ -449,3 +453,121 @@ def apply_blowout_risk(rows, spread):
     for r in bench:
         shift(r, min(3.0, trim * len(starters) / len(bench)))
     return rows
+
+
+def before_game(logs, players, event_id):
+    """Split logs into what was known before one finished game, and what each player then did.
+    Returns (history, {player id: actual row}, {player id: status}). Who sat is known only afterwards,
+    so it stands in for the pregame injury report."""
+    actual = {pid: g for pid, games in logs.items() for g in games if g["game"]["id"] == event_id and minutes(g) > 0}
+    if not actual:
+        return logs, {}, {}
+    cutoff = min(g["game"]["date"] for g in actual.values())
+    history = {pid: [g for g in games if g["game"]["date"] < cutoff] for pid, games in logs.items()}
+    statuses = {}
+    for p in players:
+        pid, team_id = p["id"], p["team"]["id"]
+        absent = games_missed(history, [q["id"] for q in players if q["team"]["id"] == team_id], pid, team_id)
+        if pid not in actual:
+            statuses[pid] = "not playing" if absent >= 2 else "out"
+        elif absent >= 2:
+            statuses[pid] = "returning"
+    return history, actual, statuses
+
+
+MATCHUP_LIMIT = .06  # defense, pace, zones, rest and fouls together; my choice, so they cannot pile up
+
+
+def limit_matchup(rows, before):
+    """Keep all matchup adjustments combined within the limit. before: {player id: stats} taken ahead of them."""
+    for r in rows:
+        start = before.get(r["player"]["id"])
+        if not start:
+            continue
+        for stat in ("PTS", "REB", "AST"):
+            now, base = r["stats"][stat], start[stat]
+            kept = max(base * (1 - MATCHUP_LIMIT), min(base * (1 + MATCHUP_LIMIT), now))
+            if now and kept != now:
+                for block in r["scenarios"].values():
+                    block[stat] *= kept / now
+                r["stats"][stat] = kept
+        for block in [r["stats"], *r["scenarios"].values()]:
+            for combo, keys in STATS.items():
+                block[combo] = sum(block[k.upper()] for k in keys)
+    return rows
+
+
+def over_chance(history, projected, line):
+    """(chance of going over, low, high) from how far his recent games swung around their own average.
+    history: his values, newest first. None with fewer than 8 games. An estimate, not a tested probability."""
+    values = history[:20]
+    if len(values) < 8 or projected is None:
+        return None
+    swings = sorted(v - mean(values) for v in values)
+    chance = (sum(projected + s > line for s in swings) + 2) / (len(swings) + 4)
+    quarter = len(swings) // 4
+    return chance, max(0.0, projected + swings[quarter]), max(0.0, projected + swings[-quarter - 1])
+
+
+def under_reasons(line, past, expected_minutes, margin):
+    """What the box score shows about a game that fell short. [(category, detail)].
+    line: the actual row. past: his earlier games. margin: final points difference."""
+    out, played = [], minutes(line)
+    short = played <= expected_minutes - 4
+    if short:
+        detail = f"{played:.0f} of {expected_minutes:.0f} expected min"
+        if (line.get("pf") or 0) >= 5:
+            out.append(("Foul trouble", f"{line['pf']:.0f} fouls, {detail}"))
+        elif margin >= 15:
+            out.append(("Blowout", f"{margin}-point game, {detail}"))
+        else:
+            out.append(("Fewer minutes", f"{detail}; box score doesn't say why"))
+    tried = sum(g.get("fga") or 0 for g in past)
+    fga, fgm = line.get("fga") or 0, line.get("fgm") or 0
+    if tried and past:
+        usual = sum(g.get("fgm") or 0 for g in past) / tried
+        if fga >= 6 and fgm / fga <= usual - .10:
+            out.append(("Cold shooting", f"{fgm:.0f}-{fga:.0f} (usually {100 * usual:.0f}%)"))
+        per_minute = tried / max(1.0, sum(map(minutes, past)))
+        if played and fga < .75 * per_minute * played:
+            out.append(("Fewer shots", f"{fga:.0f} shots in {played:.0f} min (usual pace {per_minute * played:.0f})"))
+        if (line.get("fta") or 0) <= mean((g.get("fta") or 0) for g in past) - 3:
+            out.append(("Few free throws", f"{line.get('fta') or 0:.0f} attempts"))
+    return out or [("Normal swing", "nothing in the box score stands out")]
+
+
+def cold_nights(games):
+    """How often he has shot badly (FG% 10+ points under his own mark), and what came before. Newest first.
+    Returns None with under 10 usable games."""
+    played = [g for g in games if minutes(g) > 0 and (g.get("fga") or 0) >= 6]
+    if len(played) < 10:
+        return None
+    usual = sum(g.get("fgm") or 0 for g in played) / sum(g["fga"] for g in played)
+    cold = [(g.get("fgm") or 0) / g["fga"] <= usual - .10 for g in played]
+    rate = lambda flags: (sum(flags), len(flags))
+    second = []
+    for i in range(len(played) - 1):
+        now, before = played[i].get("game", {}).get("date"), played[i + 1].get("game", {}).get("date")
+        if now and before and (date.fromisoformat(now) - date.fromisoformat(before)).days == 1:
+            second.append(cold[i])
+    bad = [g["pts"] for g, c in zip(played, cold) if c]
+    return {"usual": usual, "all": rate(cold), "after_cold": rate([cold[i] for i in range(len(cold) - 1) if cold[i + 1]]),
+            "back_to_back": rate(second), "points": mean(bad) if bad else None}
+
+
+def shot_line(games):
+    """Per-game shots taken and made, FG% and points. None with no games."""
+    if not games:
+        return None
+    fga = sum(g.get("fga") or 0 for g in games)
+    fgm = sum(g.get("fgm") or 0 for g in games)
+    return {"games": len(games), "fga": fga / len(games), "fgm": fgm / len(games),
+            "pct": 100 * fgm / fga if fga else None, "pts": mean(g["pts"] for g in games)}
+
+
+def shots_without(games, mate_games):
+    """(his line when the teammate played, his line when the teammate sat), for one team's games."""
+    played = {g["game"]["id"] for g in mate_games if minutes(g) > 0}
+    mine = [g for g in games if minutes(g) > 0]
+    return (shot_line([g for g in mine if g["game"]["id"] in played]),
+            shot_line([g for g in mine if g["game"]["id"] not in played]))
