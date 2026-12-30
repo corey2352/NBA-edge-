@@ -387,6 +387,26 @@ def game_starters(event_id: str):
     return parse_starters(_fetch("ESPN", f"{ESPN_SITE}/summary", {"event": event_id}))
 
 
+def parse_scores(payload):
+    """{(away team, home team): {state, away, home, clock}} from ESPN's scoreboard."""
+    out = {}
+    for event in (payload or {}).get("events") or []:
+        for comp in event.get("competitions") or []:
+            sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
+            kind = ((comp.get("status") or event.get("status") or {}).get("type")) or {}
+            if "home" not in sides or "away" not in sides or kind.get("state") not in ("in", "post"):
+                continue
+            names = tuple(_team_name((sides[s].get("team") or {}).get("displayName")) for s in ("away", "home"))
+            out[names] = {"state": kind["state"], "clock": str(kind.get("shortDetail") or ""),
+                          "away": str(sides["away"].get("score", "")), "home": str(sides["home"].get("score", ""))}
+    return out
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def live_scores(day: str):
+    return parse_scores(_fetch("ESPN", f"{ESPN_SITE}/scoreboard", {"dates": day.replace("-", "")}))
+
+
 def parse_pace(payload):
     """Possessions per team in one game (FGA - offensive rebounds + turnovers + 0.44*FTA), or None."""
     teams_box = ((payload or {}).get("boxscore") or {}).get("teams") or []

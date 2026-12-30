@@ -1,4 +1,5 @@
 """Mobile-first NBA Edge interface using reusable Streamlit components and shared styling."""
+import hashlib
 from datetime import datetime
 import altair as alt
 import streamlit as st
@@ -10,10 +11,10 @@ from core import CT
 from props import fetch_props, MARKETS
 from core import STATS, minutes, game_started, parse_games, parse_props, name_key
 from engine import OUT
-from data_edge import team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
+from data_edge import live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v25"
+VERSION = "v26"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -261,6 +262,42 @@ def _load(event, today, with_defense=True):
             'day': today, 'season': season}
 
 
+def _scores(day):
+    try:
+        return live_scores(day.isoformat())
+    except ProviderError:
+        return None
+
+
+def _picker_label(name, event, scores):
+    game = (scores or {}).get((event['away_team'], event['home_team']))
+    if not game:
+        return name
+    away, home = event.get('away_team_abbreviation'), event.get('home_team_abbreviation')
+    tag = '🔴 LIVE' if game['state'] == 'in' else 'FINAL'
+    return f"{tag} · {away} {game['away']} – {home} {game['home']}"
+
+
+@st.fragment(run_every=30)
+def _live_card(event, day):
+    """Refreshes itself every 30 seconds while the main page is open."""
+    scores = _scores(day)
+    if scores is None:
+        _box('Live score could not be loaded right now.')
+        return
+    game = scores.get((event['away_team'], event['home_team']))
+    if not game:
+        return
+    live = game['state'] == 'in'
+
+    def side(key):
+        return (f'<div style="text-align:center">{cards.logo(event.get(key + "_team_abbreviation"), 46)}<br>'
+                f'<b style="font-size:2rem">{_safe(game[key])}</b></div>')
+    _box('<div style="display:grid;grid-template-columns:1fr 1.2fr 1fr;align-items:center">' + side('away')
+         + f'<div style="text-align:center"><b style="color:{RED if live else GREEN}">{"● LIVE" if live else "FINAL"}</b><br>'
+         f'<small>{_safe(game["clock"])}</small></div>' + side('home') + '</div>', f'border-color:{RED if live else GREEN}')
+
+
 def render(events, today, page):
     st.markdown(CSS, unsafe_allow_html=True)
     if page == 'Settings':
@@ -269,10 +306,20 @@ def render(events, today, page):
         return
     labels = {f"{e['away_team']} at {e['home_team']}": e for e in events}
     names = list(labels)
-    if st.session_state.get('edge_game_picker') not in names:
-        st.session_state.edge_game_picker = names[0]
+    # A changing score changes the labels, which resets a dropdown, so the pick is remembered separately.
+    old_key = st.session_state.get('edge_picker_key')
+    picked = st.session_state.get(old_key) if old_key else None
+    if picked not in names:
+        picked = st.session_state.get('edge_picked')
+    if picked not in names:
+        picked = names[0]
         st.session_state.edge_detail_id = None
-    selected = st.selectbox('GAME', names, key='edge_game_picker')
+    scores = _scores(today)
+    shown = [_picker_label(n, labels[n], scores) for n in names]
+    key = 'edge_game_' + hashlib.md5('|'.join(shown).encode()).hexdigest()[:10]
+    st.session_state.edge_picker_key = key
+    selected = st.selectbox('GAME', names, index=names.index(picked), key=key, format_func=lambda n: shown[names.index(n)])
+    st.session_state.edge_picked = selected
     if st.session_state.get('edge_last_game') not in (None, selected):
         st.session_state.edge_detail_id = None
     st.session_state.edge_last_game = selected
@@ -476,6 +523,8 @@ def _close_card(ctx, rows):
 
 def _today(ctx, rows):
     event, game = ctx['event'], ctx['game']
+    if game_started(event):
+        _live_card(event, ctx['day'])
     _box(_game_card(event, game))
     groups = _banner(game, rows)
     _close_card(ctx, rows)

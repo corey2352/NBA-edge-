@@ -8,7 +8,7 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v25"
+VERSION = "v26"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN"]
 SPANS = {"L5": 5, "L10": 10, "L15": 15, "L20": 20, "Season": None}

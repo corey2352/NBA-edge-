@@ -314,3 +314,15 @@ def test_heavily_favored_games_trim_starters_and_block_overs():
     assert rows[0]["blowout"] and rows[0]["minutes"] < 32 and rows[0]["stats"]["PTS"] < 20
     assert rows[0]["scenarios"]["normal"] == rows[0]["stats"] and rows[1]["stats"]["PTS"] > 20
     assert player.verdict(25, 20, 28, 28, True)[0] == "red"
+
+
+def test_live_scores_are_read_from_the_scoreboard():
+    import data_edge
+    def side(where, name, score):
+        return {"homeAway": where, "score": score, "team": {"displayName": name}}
+    def event(state, detail):
+        return {"competitions": [{"status": {"type": {"state": state, "shortDetail": detail}},
+                                  "competitors": [side("home", "Charlotte Hornets", "97"), side("away", "Orlando Magic", "77")]}]}
+    found = data_edge.parse_scores({"events": [event("in", "1:06 - 4th")]})
+    assert found[("Orlando Magic", "Charlotte Hornets")] == {"state": "in", "clock": "1:06 - 4th", "away": "77", "home": "97"}
+    assert data_edge.parse_scores({"events": [event("pre", "7:00 PM")]}) == {}
