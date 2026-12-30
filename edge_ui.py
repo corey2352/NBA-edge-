@@ -9,10 +9,10 @@ from core import CT
 from props import fetch_props, MARKETS
 from core import STATS, parse_games, parse_props, name_key
 from engine import OUT
-from data_edge import todays_starters, game_starters, injury_report, teams, roster, logs, league_defense, ProviderError, clear_provider_cache
-from engine import project_team
+from data_edge import team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, league_defense, ProviderError, clear_provider_cache
+from engine import project_team, baseline
 
-VERSION = "v15"
+VERSION = "v17"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -38,10 +38,10 @@ CSS = r"""
 .face{border-radius:10px;object-fit:cover;object-position:top;background:#17233d}
 .pill{background:#16b84e;color:#fff;border-radius:16px;padding:5px 9px;font-weight:700;font-size:.85rem;white-space:nowrap;text-align:center}
 .dot{width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:800;color:#04110a}
-[class*="st-key-row_"]{position:relative;gap:0!important}
-[class*="st-key-row_"] [data-testid="stElementContainer"]:has(button){position:absolute;inset:0;margin:0;z-index:2}
-[class*="st-key-row_"] [data-testid="stElementContainer"]:has(button) *{width:100%!important;height:100%!important}
-[class*="st-key-row_"] button{opacity:0}
+[class*="st-key-row_"]{flex-wrap:nowrap!important;gap:6px!important}
+[class*="st-key-row_"]>div:first-child{min-width:0;flex:1 1 0!important}
+[class*="st-key-row_"] [data-testid="stMarkdownContainer"]{margin-bottom:0!important}
+.stApp [class*="st-key-row_"] button{min-width:40px;min-height:54px;padding:0;border-radius:12px;font-size:1.5rem;background:#5531d6!important;border-color:#7c5cff!important}
 
 /* header and menu */
 .st-key-topbar{position:relative;padding-bottom:10px;border-bottom:1px solid #1b2a47}
@@ -131,10 +131,10 @@ def _dot(status):
 
 
 def _tap_row(key, html):
-    """A card that can be tapped anywhere."""
-    with st.container(key=f'row_{key}'):
-        _html(html)
-        return st.button('Open', key=f'tap_{key}')
+    """A card with a visible open button beside it (works in iPhone Safari)."""
+    with st.container(horizontal=True, vertical_alignment='center', gap='small', key=f'row_{key}'):
+        st.markdown(html, unsafe_allow_html=True, width='stretch')
+        return st.button('›', key=f'tap_{key}', width='content')
 
 
 def _open(pid):
@@ -164,6 +164,18 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
     game = dict(ctx['game'])
     if total is not None: game['total'] = total
     if spread is not None: game['spread'] = spread
+    losses = []
+    for tid in ctx['tids']:
+        missing = []
+        for p in ctx['players']:
+            if (p.get('team') or {}).get('id') == tid and statuses.get(p['id']) in ('out', 'questionable'):
+                base = baseline(ctx['hist'].get(p['id'], []))
+                missing.append((statuses[p['id']], base['rates']['PTS'] * base['minutes']))
+        losses.append(model.injury_loss(missing))
+    margin = model.expected_margin(game.get('spread'), losses[1], losses[0])
+    ctx['closeness'] = {'margin': margin, 'away_loss': losses[0], 'home_loss': losses[1]} if statuses == ctx.get('statuses') else ctx.get('closeness')
+    if margin is not None:
+        game['spread'] = -margin
     out = {}
     for idx, tid in enumerate(ctx['tids']):
         roster_rows = [p for p in ctx['players'] if (p.get('team') or {}).get('id') == tid]
@@ -174,6 +186,8 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         team_hist = {p: [g for g in ctx['hist'].get(p, []) if g['team'].get('id') == tid] for p in ids}
         model.teammate_out(out[tid], team_hist, ids, [p for p in ids if statuses.get(p) == 'out'])
         model.adjust(out[tid], ctx['ranks'], ctx['tids'][1 - idx], ctx['day'])
+        paces = ctx.get('pace') or {}
+        model.apply_pace(out[tid], model.pace_factor(paces.get(tid), paces.get(ctx['tids'][1 - idx])))
         rates = model.usage(team_hist, ids)
         for r in out[tid]:
             r['usage'] = rates.get(r['player']['id'])
@@ -200,7 +214,12 @@ def _load(event, today, with_defense=True):
         except ProviderError as exc:
             st.warning(f'Defense not applied. {exc}')
     game = (parse_games([event], datetime.fromisoformat(event['commence_time'].replace('Z', '+00:00')).astimezone(CT).date()) or [{}])[0]
-    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks,
+    pace = {}
+    with st.spinner('Checking both teams\' pace'):
+        for tid in tids:
+            recent = {g['game']['id']: g['game']['date'] for games in hist.values() for g in games if g['team'].get('id') == tid}
+            pace[tid] = team_pace(tuple(sorted(recent, key=recent.get, reverse=True)[:10]))
+    return {'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'ranks': ranks, 'pace': pace,
             'day': today, 'season': season}
 
 
@@ -346,15 +365,16 @@ def _groups(rows):
                                  ('Starters<br>Unders', True, False), ('Bench<br>Unders', False, False)):
         changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in rows
                    if r['starter'] == starter and r['minutes'] >= 10 and r['status'] not in OUT and _average(r, 'PRA') >= 5]
-        picked = [c for c in changes if (c > 0) == over]
+        picked = [c for c in changes if (c >= 3 if over else c <= -3)]
         out.append((title, sum(picked) / len(picked) if picked else None, len(picked), len(changes), over))
     return out
 
 
 def _banner(game, rows):
     groups = _groups(rows)
-    scored = [(n / total * abs(avg), title.replace('<br>', ' ')) for title, avg, n, total, _ in groups if avg is not None and total]
-    favors = max(scored)[1] if scored and max(scored)[0] >= 1 else 'Nothing clearly'
+    # A side is only "favored" when at least half of that group moves 3% or more that way.
+    scored = [(n / total, abs(avg), title.replace('<br>', ' ')) for title, avg, n, total, _ in groups if avg is not None and total and n / total >= .5]
+    favors = max(scored)[2] if scored else 'Nothing clearly'
     total, spread = game.get('total'), game.get('spread')
     pace = '—' if total is None else 'High' if total >= 233 else 'Low' if total <= 221 else 'Average'
     risk = next((r['risk'] for r in rows if r['risk'] is not None), None)
@@ -364,10 +384,58 @@ def _banner(game, rows):
     return groups
 
 
+def _pace_card(ctx, rows):
+    codes = [ctx['event'].get('away_team_abbreviation'), ctx['event'].get('home_team_abbreviation')]
+    paces = [ctx['pace'].get(t) for t in ctx['tids']]
+    expected = sum(paces) / 2 if all(paces) else None
+    _html('<b>Pace and Starter Overs</b>')
+    if expected is None:
+        _box('Pace could not be read for both teams, so it is not included.')
+    label = '—' if expected is None else 'Fast' if expected >= model.FAST_PACE else 'Slow' if expected <= model.SLOW_PACE else 'Average'
+    tiles = ''.join(f'<div class="tile"><small>{cards.logo(c, 18)} {c} pace</small><br><b style="font-size:1.25rem">{f"{p:.1f}" if p else "—"}</b></div>'
+                    for c, p in zip(codes, paces))
+    _html(f'<div class="g3">{tiles}<div class="tile"><small>Expected</small><br><b style="font-size:1.25rem">{f"{expected:.1f}" if expected else "—"}</b><br><small>{label}</small></div></div>')
+    for tid, code in zip(ctx['tids'], codes):
+        changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in rows
+                   if r['starter'] and r['status'] not in OUT and (r['player'].get('team') or {}).get('id') == tid and _average(r, 'PRA') >= 5]
+        change = sum(changes) / len(changes) if changes else None
+        call = model.starter_call(expected, change)
+        text, color = {'good': ('GOOD for overs', GREEN), 'bad': ('NOT good for overs', RED), 'mixed': ('No clear lean', AMBER)}[call]
+        _box(f'<div style="display:flex;justify-content:space-between;align-items:center"><b>{cards.logo(code, 22)} {code} starters</b>'
+             f'<b style="color:{color}">{text}</b></div><small>Projected PRA {"—" if change is None else f"{change:+.1f}%"} vs their season average, pace included.</small>')
+    st.caption('Pace is possessions per game over each team\'s last 10. 101 or more counts as fast, 98 or less as slow.')
+
+
+def _close_card(ctx, rows):
+    close = ctx.get('closeness') or {}
+    margin = close.get('margin')
+    _html('<b>How Close Will It Be?</b>')
+    if margin is None:
+        _box('No spread is posted and no injuries change the picture, so there is no estimate.')
+        return
+    home, away = ctx['event'].get('home_team_abbreviation'), ctx['event'].get('away_team_abbreviation')
+    posted = ctx['game'].get('spread')
+    def side(value):
+        return 'Even' if abs(value) < .5 else f'{home if value > 0 else away} by {abs(value):.1f}'
+    size = abs(margin)
+    label, color = ('Close game', GREEN) if size <= 5 else ('Could pull away', AMBER) if size <= 10 else ('Lopsided', RED)
+    risk = next((r['risk'] for r in rows if r['risk'] is not None), None)
+    _html('<div class="g3">'
+          f'<div class="tile"><small>Posted spread</small><br><b>{side(-posted) if posted is not None else "—"}</b></div>'
+          f'<div class="tile"><small>With injuries</small><br><b>{side(margin)}</b></div>'
+          f'<div class="tile"><small>Blowout risk</small><br><b>{f"{round(100 * risk)}%" if risk is not None else "—"}</b></div></div>')
+    _box(f'<div style="text-align:center"><b style="color:{color};font-size:1.1rem">{label}</b><br>'
+         f'<small>Estimated scoring lost to injuries: {away} {close["away_loss"]:.1f}, {home} {close["home_loss"]:.1f}</small></div>')
+    st.caption('An estimate. Sportsbooks may already include these injuries, so the gap counts at half weight against the posted spread. '
+               'Players out long term count as zero.')
+
+
 def _today(ctx, rows):
     event, game = ctx['event'], ctx['game']
     _box(_game_card(event, game))
     groups = _banner(game, rows)
+    _close_card(ctx, rows)
+    _pace_card(ctx, rows)
     _lineup_card(ctx, rows)
     _injury_card(ctx, rows)
     _html('<b>Key Insights</b>')
@@ -378,7 +446,7 @@ def _today(ctx, rows):
         tiles += (f'<div class="tile" style="background:{back}"><b style="font-size:.75rem">{title}</b><br>'
                   f'<b style="color:{color};font-size:1.05rem">{value}</b><br><small>{n} of {total}</small></div>')
     _html(f'<div class="g4">{tiles}</div>')
-    st.caption('Projected PRA compared with each player\'s season average. Not a sportsbook edge.')
+    st.caption('Players whose projected PRA is 3% or more above or below their own season average. Not a sportsbook edge.')
 
     _html('<b>Top Player Projections</b>')
     top = sorted((r for r in rows if r['base']['n'] and r['status'] not in OUT), key=lambda r: -r['stats']['PRA'])[:5]
@@ -411,10 +479,10 @@ def _players(ctx, rows):
         return
     event = ctx['event']
     away, home = event.get('away_team_abbreviation'), event.get('home_team_abbreviation')
-    _html(f'<div style="text-align:center"><b style="font-size:1.1rem">{away} vs {home}</b><br><small>All Player Projections · tap a player</small></div>')
+    _html(f'<div style="text-align:center"><b style="font-size:1.1rem">{away} vs {home}</b><br><small>All Player Projections · tap › to open a player</small></div>')
     side = st.segmented_control('Team', [away, home, 'All'], default=away, key=f'edge_team_tab_{event["id"]}', label_visibility='collapsed') or 'All'
-    grid = 'grid-template-columns:38px minmax(0,1fr) 34px 34px 34px 38px 26px;text-align:right;font-size:.82rem'
-    _html(f'<div class="row" style="{grid};background:none;border:0;padding-bottom:0"><div></div><small style="text-align:left">Player</small>'
+    grid = 'grid-template-columns:36px minmax(0,1fr) 30px 28px 28px 32px 24px;text-align:right;font-size:.8rem'
+    _html(f'<div class="row" style="{grid};background:none;border:0;padding-bottom:0;margin-right:46px"><div></div><small style="text-align:left">Player</small>'
           '<small>PTS</small><small>REB</small><small>AST</small><small>PRA</small><small></small></div>')
     for r in sorted((r for r in rows if side == 'All' or _abbr(r['player']) == side), key=lambda r: (-r['minutes'], -r['base']['minutes'])):
         p = r['player']
@@ -448,6 +516,8 @@ def _why(ctx, r):
         reasons.append(f"His games without them move points {out_effect:+.1f}.")
     if abs(r['pts_adjust']) >= .3:
         reasons.append(f"Opponent and rest move points {r['pts_adjust']:+.1f}.")
+    if abs(r.get('pace_factor', 1) - 1) >= .005:
+        reasons.append(f"Matchup pace moves his numbers {100 * (r['pace_factor'] - 1):+.1f}%.")
     total = ctx['game'].get('total')
     if total is not None:
         reasons.append(f"Game total is {total:g}.")

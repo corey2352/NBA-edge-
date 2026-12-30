@@ -219,3 +219,49 @@ def projected_starters(rows, last_game):
         if pid not in picked:
             picked.append(pid)
     return picked
+
+
+FAST_PACE, SLOW_PACE = 101.0, 98.0  # fixed cut-offs, an assumption
+
+
+def pace_factor(own, other):
+    """Tonight's pace is taken as the two teams' average. Half weight, capped at 4%."""
+    if not own or not other:
+        return 1.0
+    return max(.96, min(1.04, 1 + .5 * ((own + other) / 2 / own - 1)))
+
+
+def apply_pace(rows, factor):
+    for r in rows:
+        r["pace_factor"] = factor
+        for block in [r["stats"], *r["scenarios"].values()]:
+            for stat in block:
+                block[stat] *= factor
+    return rows
+
+
+def starter_call(expected_pace, change):
+    """'good', 'bad' or 'mixed' for a team's starter overs. change is their average PRA % vs season."""
+    if change is None or expected_pace is None:
+        return "mixed"
+    if (expected_pace >= FAST_PACE and change >= 0) or (expected_pace > SLOW_PACE and change >= 3):
+        return "good"
+    if (expected_pace <= SLOW_PACE and change <= 0) or change <= -3:
+        return "bad"
+    return "mixed"
+
+
+def injury_loss(players_points):
+    """Estimated points a team loses. players_points: (status, usual points). A quarter of a missing
+    player's scoring is treated as not replaced. Long-term absences count zero: the team and the
+    sportsbook have already adjusted to them. Capped at 10."""
+    weight = {"out": 1.0, "questionable": .5}
+    return min(10.0, sum(.25 * points * weight.get(status, 0) for status, points in players_points))
+
+
+def expected_margin(home_spread, home_loss, away_loss):
+    """Home team's expected margin, or None. With a posted spread the injury gap gets half weight,
+    because the book may already include it. Without one, assume 2.5 points of home court."""
+    if home_spread is None:
+        return 2.5 + away_loss - home_loss if home_loss or away_loss else None
+    return -home_spread + .5 * (away_loss - home_loss)

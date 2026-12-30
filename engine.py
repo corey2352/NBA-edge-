@@ -20,7 +20,7 @@ def position(p):
     for x in POSITIONS:
         if x in s:
             return x
-    return 'UNK'
+    return s if s in ('G', 'F') else 'UNK'
 
 
 def _per_minute(rows, key):
@@ -165,6 +165,9 @@ def _combos(stats):
 OUT = ('out', 'long-term out', 'not playing')
 
 
+ROTATION = 9
+
+
 def rotation_minutes(raw, vacated, caps):
     """Keep each player's usual minutes. Only minutes left by injured players are shared out,
     at most +8 each. If the roster adds up to more than 240, the bench gives up the most."""
@@ -176,13 +179,16 @@ def rotation_minutes(raw, vacated, caps):
         share = min(1.0, spare / total_room)
         for k in result:
             result[k] += room[k] * share
-    excess = sum(result.values()) - 240
+    # Only the regular rotation has to fit in 240. A full roster's averages add up to far more because
+    # deep reserves don't all play on the same night, so they keep their usual "if he plays" minutes.
+    rotation = sorted(result, key=result.get, reverse=True)[:ROTATION]
+    excess = sum(result[k] for k in rotation) - 240
     while excess > 1e-9:  # bench players give up more than starters; equal players share equally
-        weights = {k: max(1.0, 36 - v) for k, v in result.items() if v > 0}
+        weights = {k: max(1.0, 36 - result[k]) for k in rotation if result[k] > 0}
         total = sum(weights.values())
         for k, weight in weights.items():
             result[k] -= min(result[k], excess * weight / total)
-        excess = sum(result.values()) - 240
+        excess = sum(result[k] for k in rotation) - 240
     return result
 
 

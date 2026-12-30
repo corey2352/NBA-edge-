@@ -180,3 +180,35 @@ def test_scoring_types_from_play_descriptions():
                "plays": [{"shootingPlay": True, "pointsAttempted": 1, "scoringPlay": True, "team": {"id": "1"},
                           "coordinate": {"x": -214748340, "y": -214748365}, "participants": [{"athlete": {"id": "7"}}]}]}
     assert shots.parse(payload)[0][2:] == ("FT", True, 1, "Free throws")
+
+
+def test_full_roster_does_not_crush_minutes():
+    import engine
+    usual = [35, 34, 32, 30, 29, 24, 22, 19, 17, 15, 13, 12, 10, 9, 8, 7, 6]
+    out = engine.rotation_minutes(dict(enumerate(usual)), 0, {})
+    assert all(usual[i] - out[i] < 1.5 for i in out)
+    assert sum(sorted(out.values(), reverse=True)[:engine.ROTATION]) <= 240.001
+    assert engine.position({"position": "G"}) == "G" and engine.position({"position": "F"}) == "F"
+
+
+def test_pace_from_box_score_and_starter_call():
+    import data_edge, model
+    team = {"statistics": [{"name": "fieldGoalsMade-fieldGoalsAttempted", "displayValue": "40-90"},
+                           {"name": "freeThrowsMade-freeThrowsAttempted", "displayValue": "20-25"},
+                           {"name": "offensiveRebounds", "displayValue": "10"}, {"name": "turnovers", "displayValue": "12"}]}
+    assert data_edge.parse_pace({"boxscore": {"teams": [team, team]}}) == 103.0
+    assert data_edge.parse_pace({}) is None
+    assert model.pace_factor(96, 104) > 1 > model.pace_factor(104, 96)
+    assert model.pace_factor(None, 100) == 1
+    assert model.starter_call(103, 1) == "good" and model.starter_call(96, -1) == "bad"
+    assert model.starter_call(99.5, 1) == "mixed" and model.starter_call(None, 9) == "mixed"
+
+
+def test_injuries_move_the_expected_margin():
+    import model
+    assert model.injury_loss([("out", 28)]) == 7 and model.injury_loss([("questionable", 28)]) == 3.5
+    assert model.injury_loss([("long-term out", 28)]) == 0 and model.injury_loss([("out", 40)] * 3) == 10
+    assert model.expected_margin(-4.5, 0, 0) == 4.5
+    assert model.expected_margin(-4.5, 7, 0) == 1.0
+    assert model.expected_margin(-4.5, 0, 7) == 8.0
+    assert model.expected_margin(None, 0, 0) is None

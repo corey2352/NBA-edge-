@@ -384,3 +384,35 @@ def todays_starters(day: str, home_code: str):
 @st.cache_data(ttl=86400, show_spinner=False)
 def game_starters(event_id: str):
     return parse_starters(_fetch("ESPN", f"{ESPN_SITE}/summary", {"event": event_id}))
+
+
+def parse_pace(payload):
+    """Possessions per team in one game (FGA - offensive rebounds + turnovers + 0.44*FTA), or None."""
+    teams_box = ((payload or {}).get("boxscore") or {}).get("teams") or []
+    found = []
+    for block in teams_box:
+        stats = {s.get("name"): str(s.get("displayValue", "")) for s in block.get("statistics") or []}
+        try:
+            fga = float(stats["fieldGoalsMade-fieldGoalsAttempted"].split("-")[1])
+            fta = float(stats["freeThrowsMade-freeThrowsAttempted"].split("-")[1])
+            found.append(fga - float(stats["offensiveRebounds"]) + float(stats.get("totalTurnovers") or stats["turnovers"]) + .44 * fta)
+        except (KeyError, IndexError, ValueError):
+            return None
+    return sum(found) / 2 if len(found) == 2 else None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _game_pace(event_id: str):
+    return parse_pace(_fetch("ESPN", f"{ESPN_SITE}/summary", {"event": event_id}))
+
+
+def team_pace(event_ids: tuple):
+    """Average pace over a team's recent games, or None with fewer than 3 readable games."""
+    def one(event_id):
+        try:
+            return _game_pace(event_id)
+        except ProviderError:
+            return None
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        values = [v for v in pool.map(one, event_ids) if v]
+    return sum(values) / len(values) if len(values) >= 3 else None
