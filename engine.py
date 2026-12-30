@@ -28,6 +28,19 @@ def _per_minute(rows, key):
     return sum(float(g.get(key) or 0) for g in rows) / total_minutes if total_minutes else 0.0
 
 
+BLOWOUT_MARGIN = 20  # my cut-off for a game that "turned out to be a blowout"
+BLOWOUT_SPREAD = 9.0  # tonight counts as a likely blowout at this spread
+
+
+def minutes_games(played, blowout_night=False):
+    """Games the minutes projection learns from. Lopsided games distort playing time, so they are left out
+    unless tonight looks lopsided too. Too few close games: use them all."""
+    if blowout_night:
+        return played
+    close = [g for g in played if (g.get('margin') or 0) < BLOWOUT_MARGIN]
+    return close if len(close) >= 5 else played
+
+
 def expected_playing_time(played):
     """Recent minutes matter most. Games cut short (under half his usual, often an injury or ejection) are skipped."""
     usual = median(minutes(g) for g in played[:15])
@@ -51,7 +64,7 @@ def steady_points_rate(played, weighted, fallback):
     return volume * (.7 * season + .3 * recent)
 
 
-def baseline(logs, blend=None):
+def baseline(logs, blend=None, blowout_night=False):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
     Rates: season 40%, last 20 30%, last 10 20%, last 5 10%. Recent windows overlap the season on purpose.
@@ -73,12 +86,13 @@ def baseline(logs, blend=None):
     def rate(rows, key):
         total_mins = sum(minutes(g) for g in rows)
         return sum(float(g.get(key) or 0) for g in rows) / total_mins if total_mins else 0.0
-    expected_minutes = expected_playing_time(played)
+    usable = minutes_games(played, blowout_night)
+    expected_minutes = expected_playing_time(usable)
     rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
     rates['PTS'] = steady_points_rate(played, weighted, rates['PTS'])
     if blend:  # pull toward the season average by however much tested best on real games
         own_minutes = expected_minutes
-        expected_minutes += blend.get('MIN', 0) * (average([minutes(g) for g in played]) - own_minutes)
+        expected_minutes += blend.get('MIN', 0) * (average([minutes(g) for g in usable]) - own_minutes)
         for s in BASE_STATS:
             recent = rates[s] * own_minutes
             season = average([value(g, s) for g in played])
@@ -115,7 +129,7 @@ def baseline(logs, blend=None):
     else:
         cold_factor = hot_factor = 0.0
 
-    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played),
+    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played), 'blowouts_skipped': len(played) - len(usable),
             'fga': fga_rate * expected_minutes, 'fg3a': fg3a_rate * expected_minutes,
             'fta': fta_rate * expected_minutes, 'two_pa': two_pa,
             'fg_pct': fg_pct, 'fg2_pct': fg2_pct, 'fg3_pct': fg3_pct, 'ft_pct': ft_pct,
@@ -237,7 +251,8 @@ def recent_share(players, logs, n=10):
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None, blend=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
-    bases = {p['id']: baseline(logs.get(p['id'], []), blend) for p in players}
+    lopsided = spread is not None and abs(spread) >= BLOWOUT_SPREAD
+    bases = {p['id']: baseline(logs.get(p['id'], []), blend, lopsided) for p in players}
     active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}

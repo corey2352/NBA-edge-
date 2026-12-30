@@ -627,3 +627,42 @@ def test_long_absent_teammate_still_counts_through_the_season_share():
            "adjustments": {s: {"injury_proxy": 0.0} for s in stats}}
     model.teammate_out([row], logs, [1, 2], [2])
     assert row["stats"]["PTS"] > 22  # part of the projection's weight was on games with him
+
+
+def test_defense_counts_shots_allowed_to_a_position():
+    import picks, shots
+    box = {"boxscore": {"players": [{"team": {"abbreviation": "BOS"}, "statistics": [{"keys": ["x"], "labels": ["PTS", "REB", "AST", "FG"],
+           "athletes": [{"athlete": {"id": "5", "position": {"abbreviation": "G"}}, "stats": ["12", "3", "4", "5-11"]}]}]}]}}
+    rows = shots.parse_players(box)
+    if rows:
+        assert rows[0][2]["FGA"] == 11
+    data = {"a": ([], [("F", 99, {"PTS": 1, "REB": 1, "AST": 1, "FGA": 20})])}
+    assert shots.position_ranks({1: ["a"]}, data)["F"][1]["FGA"][0] == 20
+    marks = picks.signals([0], 30, 30, [{"fga": 10, "fgm": 5}], True, False, allowed=(19.0, 27, 1))
+    assert ("Shots allowed", 1, "19.0 a game to his position (#27)") in marks
+
+
+def test_blowout_games_do_not_set_minutes_unless_tonight_is_one():
+    from engine import baseline
+    def game(i, mins, margin):
+        return {"min": str(mins), "pts": mins, "reb": 5, "ast": 5, "fga": 10, "fgm": 5, "margin": margin, "game": {"date": f"d{i}"}}
+    logs = [game(i, 22, 30) for i in range(4)] + [game(i, 34, 6) for i in range(4, 16)]
+    normal, lopsided = baseline(logs), baseline(logs, blowout_night=True)
+    assert normal["minutes"] == 34 and normal["blowouts_skipped"] == 4
+    assert lopsided["minutes"] < 33 and lopsided["blowouts_skipped"] == 0
+    assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
+
+
+def test_foul_and_turnover_risk_block_overs_only():
+    import picks
+    def game(mins, pf, tov):
+        return {"min": str(mins), "pf": pf, "tov": tov}
+    clean = [game(32, 2, 2)] * 12
+    assert [v for _, v, _ in picks.risk_marks(clean)] == [0, 0]
+    fouls = [game(24, 5, 2)] * 3 + [game(33, 2, 2)] * 9
+    loose = [game(25, 2, 5)] * 3 + [game(33, 2, 2)] * 9
+    soft = [("Defense", 1, "Soft")]
+    for games, word in ((fouls, "Foul"), (loose, "Turnover")):
+        marks = soft + picks.risk_marks(games)
+        assert word in picks.veto("Over", marks) and not picks.veto("Under", [("Defense", -1, "Tough")] + marks[1:])
+    assert not picks.veto("Over", soft + picks.risk_marks(clean))

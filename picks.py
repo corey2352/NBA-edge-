@@ -8,7 +8,9 @@ from pathlib import Path
 
 import requests
 
-VERSION = "v47"
+from core import minutes
+
+VERSION = "v51"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -269,7 +271,7 @@ def mark_best(records, date, away):
     return records
 
 
-def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met=None, form=None):
+def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met=None, form=None, allowed=None):
     """The checks behind a line, each +1 (helps the over), 0 or -1. games: newest first."""
     defense = (sum(tiers) > 0) - (sum(tiers) < 0)
     out = [("Defense", defense, ("Tough", "Neutral", "Soft")[defense + 1])]
@@ -288,6 +290,9 @@ def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met
         recent, season = shots(games[:5]), shots(games)
         out.append(("Shots", 1 if recent - season >= 1.5 else -1 if season - recent >= 1.5 else 0,
                     f"{recent:.1f} a game last 5 vs {season:.1f} season"))
+    if allowed is not None and scoring:
+        per_game, rank, way = allowed
+        out.append(("Shots allowed", way, f"{per_game:.1f} a game to his position (#{rank})"))
     if form is not None and form[1]:
         recent, season = form
         out.append(("Form", 1 if recent >= 1.1 * season else -1 if recent <= .9 * season else 0,
@@ -304,12 +309,40 @@ def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met
     return out
 
 
+RISKS = (("Fouls", "pf", "fouls"), ("Turnovers", "tov", "turnovers"))
+BAD_NIGHT = 4  # fouls or turnovers in one game
+
+
+def risk_marks(games):
+    """Can fouls or turnovers cost him minutes? -1 when they can, 0 when they have not been a problem.
+    games: newest first, last 20 used. High if he averages 4.5 per 36 minutes, or if in 3+ games with 4 or
+    more he played at least 3 minutes less than in his other games. Cut-offs are my own judgment."""
+    out = []
+    for label, key, word in RISKS:
+        played = [g for g in games if g.get(key) is not None and minutes(g) > 0][:20]
+        if len(played) < 5:
+            continue
+        per36 = 36 * sum(g[key] for g in played) / sum(map(minutes, played))
+        rough = [minutes(g) for g in played if g[key] >= BAD_NIGHT]
+        other = [minutes(g) for g in played if g[key] < BAD_NIGHT]
+        lost = sum(other) / len(other) - sum(rough) / len(rough) if rough and other else 0
+        high = per36 >= 4.5 or (len(rough) >= 3 and lost >= 3)
+        text = f"{'high' if high else 'low'} risk: {per36:.1f} per 36 min, {len(rough)} game(s) with {BAD_NIGHT}+"
+        if len(rough) >= 3 and lost >= 3:
+            text += f", about {lost:.0f} fewer min in those"
+        out.append((label, -1 if high else 0, text))
+    return out
+
+
 def veto(pick, marks):
     """Soft defense suits an over and tough suits an under. Neutral can go either way,
     but only when his production backs that side."""
     if pick not in ("Over", "Under"):
         return ""
     way = 1 if pick == "Over" else -1
+    risky = [label.lower()[:-1] for label, value, _ in marks if label in ("Fouls", "Turnovers") and value < 0]
+    if way > 0 and risky:  # an under is helped by lost minutes, an over is not
+        return f"{' and '.join(risky).capitalize()} risk could cut his minutes, so the over is not recommended."
     defense = marks[0][1] * way
     if defense > 0:
         return ""

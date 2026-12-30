@@ -83,6 +83,9 @@ def parse_players(payload):
                 made = str(stats.get("3PT", "")).split("-")[0]
                 if made.isdigit():
                     line["3PM"] = float(made)
+                tried = str(stats.get("FG", "")).split("-")[-1]
+                if tried.isdigit():
+                    line["FGA"] = float(tried)
                 who = str((row.get("athlete") or {}).get("id", ""))
                 line["id"], line["spot"] = int(who) if who.isdigit() else None, letters if letters in FIVE else None
                 if group and team:
@@ -150,7 +153,7 @@ def player_how(player_id, logs):
 
 
 def _finished_games(day, days_back=24):
-    """{event id: (date, [team ids])} for completed regular season games before `day`."""
+    """{event id: (date, [team ids], winning margin or None)} for completed regular season games before `day`."""
     def one(n):
         stamp = (date.fromisoformat(day) - timedelta(days=n)).strftime("%Y%m%d")
         try:
@@ -171,7 +174,13 @@ def _finished_games(day, days_back=24):
                      for comp in event.get("competitions") or [] for c in comp.get("competitors") or []]
             teams = [d.ID_BY_ABBR.get(d.FROM_ESPN.get(c, c)) for c in codes]
             if len(teams) == 2 and all(teams):
-                found[str(event.get("id"))] = (stamp, teams)
+                try:
+                    one_score, two_score = [int(c.get("score")) for comp in event.get("competitions") or []
+                                            for c in comp.get("competitors") or []]
+                    margin = abs(one_score - two_score)
+                except (TypeError, ValueError):
+                    margin = None
+                found[str(event.get("id"))] = (stamp, teams, margin)
     return found
 
 
@@ -206,17 +215,19 @@ def position_ranks(recent, data, last=None, spots=None):
                 allowed = {k: sum(r[k] for r in rows) / len(used) for k in ("PTS", "REB", "AST")}
                 for combo, keys in STATS.items():
                     allowed[combo] = sum(allowed[k.upper()] for k in keys)
-                if all("3PM" in r for r in rows):
-                    allowed["3PM"] = sum(r["3PM"] for r in rows) / len(used)
+                for extra in ("3PM", "FGA"):
+                    if all(extra in r for r in rows):
+                        allowed[extra] = sum(r[extra] for r in rows) / len(used)
                 positions.setdefault(group, {})[team] = allowed
-    return {group: _ranked(teams, tuple(next(iter(teams.values())))) for group, teams in positions.items()}
+    return {group: _ranked(teams, tuple(k for k in next(iter(teams.values())) if all(k in t for t in teams.values())))
+            for group, teams in positions.items()}
 
 
 def _load_games(day, days_back):
     """({team: [game ids, newest first]}, {game id: summary})"""
     found = _finished_games(day, days_back)
     recent = {}
-    for event_id, (stamp, teams) in sorted(found.items(), key=lambda kv: kv[1][0], reverse=True):
+    for event_id, (stamp, teams, _) in sorted(found.items(), key=lambda kv: kv[1][0], reverse=True):
         for team in teams:
             recent.setdefault(team, []).append(event_id)
 
@@ -229,7 +240,7 @@ def _load_games(day, days_back):
         data = dict(pool.map(one, found))
     if not found or sum(v is None for v in data.values()) > len(found) * .1:
         raise d.ProviderError("incomplete", "ESPN: recent games could not be loaded for defense ranks.")
-    return recent, data
+    return recent, data, {i: v[2] for i, v in found.items() if v[2] is not None}
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -240,10 +251,10 @@ def league(day: str):
     opening = date(today.year if today.month >= 10 else today.year - 1, 10, 15)
     window = "season"
     try:
-        recent, data = _load_games(day, max((today - opening).days, 24))
+        recent, data, margins = _load_games(day, max((today - opening).days, 24))
     except d.ProviderError:
         window = "last 10"  # the whole season would not load, so fall back to recent games
-        recent, data = _load_games(day, 24)
+        recent, data, margins = _load_games(day, 24)
     wanted = sorted({i for ids in recent.values() for i in ids[:10]})
     spots = d.depth_positions(tuple(sorted(d.TEAM_BY_ID)))
     zones, fta = {}, {}
@@ -257,7 +268,7 @@ def league(day: str):
     return {"zones": _ranked(zones, (*ZONES, *HOW)),
             "positions": position_ranks(recent, data, None if window == "season" else 10, spots),
             "positions_recent": {"L10": position_ranks(recent, data, 10, spots), "L5": position_ranks(recent, data, 5, spots)},
-            "window": window, "fta": fta, "games": len(wanted)}
+            "window": window, "margins": margins, "fta": fta, "games": len(wanted)}
 
 
 PLAY_KEYS = {"pts": "PTS", "reb": "REB", "ast": "AST", "fga": "FGA", "fgm": "FGM", "fta": "FTA", "fg3m": "3PM", "fg3a": "3PA"}
