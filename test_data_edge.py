@@ -113,3 +113,70 @@ def test_app_starts():
     app.secrets["APP_PASSWORD"] = "pw"
     app.run()
     assert not app.exception
+
+
+def test_injury_report_marks_players_and_manual_choice_wins():
+    import model
+    report = d.parse_injuries({"injuries": [{"displayName": "Los Angeles Clippers", "injuries": [
+        {"athlete": {"displayName": "Sam Test Jr."}, "status": "Out"},
+        {"athlete": {"displayName": "Al Day"}, "status": "Day-To-Day"}]}]})
+    team = {"id": 1, "full_name": "LA Clippers"}
+    players = [{"id": i, "first_name": f, "last_name": l, "team": team}
+               for i, f, l in ((1, "Sam", "Test"), (2, "Al", "Day"))]
+    statuses, _ = model.apply_injuries(players, {}, report, {})
+    assert statuses == {1: "out", 2: "questionable"}
+    assert model.apply_injuries(players, {}, report, {1: "active"})[0][1] == "active"
+    with pytest.raises(d.ProviderError):
+        d.parse_injuries({"wrong": []})
+
+
+def test_healthy_roster_keeps_usual_minutes():
+    from engine import rotation_minutes
+    raw = {i: 30.0 for i in range(6)}
+    assert rotation_minutes(raw, 0, {}) == raw
+    deep = rotation_minutes({**{i: 32.0 for i in range(7)}, 7: 10.0, 8: 8.0}, 0, {})
+    assert abs(sum(deep.values()) - 240) < 1e-6 and 32 - deep[0] < 8 - deep[8]
+    assert rotation_minutes(raw, 30, {})[0] == 35
+
+
+def test_book_line_is_one_a_book_offers_and_names_match():
+    from core import name_key, parse_props
+    books = [{"markets": [{"key": "player_points", "outcomes": [{"name": "Over", "description": "P", "point": x}]}]}
+             for x in (20.5, 21.5, 21.5)]
+    assert parse_props({"bookmakers": books}, "player_points") == {"P": 21.5}
+    assert name_key("P.J. O'Neil-Smith III") == name_key("PJ ONeil Smith")
+
+
+def test_starters_parsed_and_projected():
+    import data_edge, model
+    payload = {"boxscore": {"players": [{"team": {"abbreviation": "GS"}, "statistics": [{"athletes": [
+        {"starter": True, "athlete": {"id": "1"}}, {"starter": False, "athlete": {"id": "2"}}]}]}]}}
+    assert list(data_edge.parse_starters(payload).values()) == [[1]]
+    assert data_edge.parse_starters({}) == {}
+    rows = [{"player": {"id": i}, "minutes": 0 if i == 1 else 40 - i} for i in range(1, 9)]
+    assert model.projected_starters(rows, [1, 7]) == [7, 2, 3, 4, 5]
+
+
+def test_zone_is_green_only_when_good_for_the_line():
+    from player import zone_color, GOOD, FAIR, BAD, NONE
+    assert zone_color(25, True, 2) == GOOD
+    assert zone_color(25, False, 2) == FAIR
+    assert zone_color(5, True, 2) == BAD
+    assert zone_color(13, True, 2) == FAIR
+    assert zone_color(None, True, 2) == NONE and zone_color(25, True, 0) == NONE
+
+
+def test_scoring_types_from_play_descriptions():
+    import shots
+    play = lambda kind, text="": {"type": {"text": kind}, "text": text}
+    assert shots.how(play("Jump Shot", "A makes jumper (B assists)"), 3) == "Catch and shoot"
+    assert shots.how(play("Jump Shot"), 2) == "Self-made jumpers"
+    assert shots.how(play("Pullup Jump Shot", "(B assists)"), 2) == "Self-made jumpers"
+    assert shots.how(play("Putback Dunk Shot"), 2) == "Putbacks"
+    assert shots.how(play("Cutting Layup Shot"), 2) == "Cuts and lobs"
+    assert shots.how(play("Driving Layup Shot"), 2) == "Drives"
+    assert shots.how({}, 1) == "Free throws"
+    payload = {"header": {"competitions": [{"competitors": [{"team": {"id": "1", "abbreviation": "LAL"}}]}]},
+               "plays": [{"shootingPlay": True, "pointsAttempted": 1, "scoringPlay": True, "team": {"id": "1"},
+                          "coordinate": {"x": -214748340, "y": -214748365}, "participants": [{"athlete": {"id": "7"}}]}]}
+    assert shots.parse(payload)[0][2:] == ("FT", True, 1, "Free throws")

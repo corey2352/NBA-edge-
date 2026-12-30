@@ -5,6 +5,25 @@ import streamlit as st
 import data_edge as d
 
 ZONES = ("At rim", "Paint", "Mid-range", "Corner 3", "Above break 3")
+HOW = ("Catch and shoot", "Self-made jumpers", "Drives", "Cuts and lobs", "Putbacks", "Other close shots", "Free throws")
+
+
+def how(play, points):
+    """How the shot was created, from ESPN's shot description. An estimate, not Synergy play types."""
+    if points == 1:
+        return "Free throws"
+    kind = str((play.get("type") or {}).get("text", "")).lower().replace("-", "").replace(" ", "")
+    if "putback" in kind or "tip" in kind:
+        return "Putbacks"
+    if "alley" in kind or "cutting" in kind:
+        return "Cuts and lobs"
+    if "driving" in kind:
+        return "Drives"
+    if any(word in kind for word in ("pullup", "stepback", "fadeaway", "turnaround")):
+        return "Self-made jumpers"
+    if "jump" in kind:
+        return "Catch and shoot" if "assists)" in str(play.get("text", "")) else "Self-made jumpers"
+    return "Other close shots"
 
 
 def zone(x, y, points):
@@ -16,7 +35,7 @@ def zone(x, y, points):
 
 
 def parse(payload):
-    """[(shooter id, shooter team, zone, made, points)], free throws excluded."""
+    """[(shooter id, shooter team, zone, made, points, how)]. Free throws have zone "FT"."""
     try:
         competitors = payload["header"]["competitions"][0]["competitors"]
         codes = {str(c["team"]["id"]): c["team"]["abbreviation"] for c in competitors}
@@ -26,7 +45,8 @@ def parse(payload):
     for play in payload.get("plays") or []:
         spot, points = play.get("coordinate") or {}, play.get("pointsAttempted")
         x, y = spot.get("x"), spot.get("y")
-        if not play.get("shootingPlay") or points not in (2, 3) or x is None or y is None or not (0 <= x <= 50 and -6 <= y <= 47):
+        on_court = x is not None and y is not None and 0 <= x <= 50 and -6 <= y <= 47
+        if not play.get("shootingPlay") or points not in (1, 2, 3) or (points != 1 and not on_court):
             continue
         try:
             shooter = int(play["participants"][0]["athlete"]["id"])
@@ -34,7 +54,8 @@ def parse(payload):
         except (KeyError, IndexError, TypeError, ValueError):
             continue
         team = d.ID_BY_ABBR.get(d.FROM_ESPN.get(code, code))
-        out.append((shooter, team, zone(x, y, points), bool(play.get("scoringPlay")), points))
+        where = "FT" if points == 1 else zone(x, y, points)
+        out.append((shooter, team, where, bool(play.get("scoringPlay")), points, how(play, points)))
     return out
 
 
@@ -60,7 +81,7 @@ def player_zones(player_id, logs):
     """His zones over the last 10 games."""
     recent = games([g["game"]["id"] for g in logs[:10]])
     mine = [s for shots in recent.values() for s in shots if s[0] == player_id]
-    total = sum(s[4] for s in mine if s[3])
+    total = sum(s[4] for s in mine if s[3] and s[2] in ZONES)
     out = []
     for name in ZONES:
         here = [s for s in mine if s[2] == name]
@@ -69,6 +90,16 @@ def player_zones(player_id, logs):
                     "FG%": round(100 * len(made) / len(here)) if here else 0,
                     "Share of points": round(100 * sum(s[4] for s in made) / total) if total else 0})
     return out
+
+
+def player_how(player_id, logs):
+    """His points by how they were scored, per game over the last 10."""
+    recent = games([g["game"]["id"] for g in logs[:10]])
+    mine = [s for shots in recent.values() for s in shots if s[0] == player_id and s[3]]
+    total = sum(s[4] for s in mine)
+    out = [{"Type": name, "Points": sum(s[4] for s in mine if s[5] == name) / max(1, len(recent)),
+            "Share": round(100 * sum(s[4] for s in mine if s[5] == name) / total) if total else 0} for name in HOW]
+    return sorted((row for row in out if row["Points"]), key=lambda row: -row["Points"])
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -86,10 +117,10 @@ def defense_zones(season):
     for team, ids in recent.items():
         used = [i for i in ids if i in shots]
         if used:
-            allowed[team] = {z: sum(s[4] for i in used for s in shots[i] if s[1] != team and s[2] == z and s[3]) / len(used)
-                             for z in ZONES}
+            allowed[team] = {z: sum(s[4] for i in used for s in shots[i] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
+                             for z in (*ZONES, *HOW)}
     result = {}
-    for z in ZONES:
+    for z in (*ZONES, *HOW):
         for rank, team in enumerate(sorted(allowed, key=lambda t: allowed[t][z]), 1):
             result.setdefault(team, {})[z] = (allowed[team][z], rank)
     return result

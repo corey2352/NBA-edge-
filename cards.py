@@ -50,15 +50,24 @@ def analysis(spread, columns, insight):
                f'<p style="margin:10px 0 0">💡 <span style="color:{AMBER}">Key insight:</span> {escape(insight)}</p>')
 
 
-def player_row(player_id, name, position, stats):
+def logo_url(abbr):
+    return f"{ESPN}/teamlogos/nba/500/{CODES.get(abbr, str(abbr).lower())}.png" if abbr else None
+
+
+def name_line(player_id, name, abbr):
+    return (f'<div style="display:flex;gap:8px;align-items:center">{photo(player_id, 40)}'
+            f'<b>{escape(name)}</b>{logo(abbr, 26)}</div>')
+
+
+def player_row(player_id, name, position, stats, abbr=None):
     cells = "".join(f'<div style="text-align:center"><small>{k}</small><br><b>{v}</b></div>' for k, v in stats.items())
     return box('<div style="display:flex;gap:10px;align-items:center">'
-               f'{photo(player_id)}<div><b>{escape(name)}</b><br><small>{escape(position)}</small></div></div>'
+               f'{photo(player_id)}<div><b>{escape(name)}</b> {logo(abbr, 24)}<br><small>{escape(position)}</small></div></div>'
                f'<div style="display:grid;grid-template-columns:repeat({len(stats)},1fr);margin-top:6px">{cells}</div>')
 
 
 def player_header(player_id, name, team, abbr, position, status, matchup):
-    color = RED if status == "out" else GREEN
+    color = RED if "out" in status or status == "not playing" else GREEN
     return box('<div style="display:flex;gap:10px;align-items:center">'
                f'{photo(player_id, 84)}<div style="flex:1"><b style="font-size:1.25rem">{escape(name)}</b><br>'
                f'{escape(team)} • {escape(position)}<br><span style="color:{color}"><b>{escape(status.title())}</b></span><br>'

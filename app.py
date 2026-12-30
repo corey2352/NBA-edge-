@@ -13,6 +13,13 @@ import slip
 from core import CT, parse_games, normalize_nba_game
 from data_edge import games_for_date, clear_provider_cache, ProviderError
 
+VERSION = "v15"
+st._config.set_option("theme.base", "dark")
+st._config.set_option("theme.primaryColor", "#7c5cff")
+st._config.set_option("theme.backgroundColor", "#050b18")
+st._config.set_option("theme.secondaryBackgroundColor", "#0f1a30")
+st._config.set_option("theme.textColor", "#f8fafc")
+
 st.set_page_config(
     page_title="NBA Edge AI",
     page_icon="🏀",
@@ -32,6 +39,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if VERSION != getattr(edge_ui, "VERSION", None) or VERSION != getattr(edge_ui.player, "VERSION", None):
+    st.error("Some files on GitHub are old copies. Upload every file from the newest ZIP, then reboot.")
+    st.stop()
+
+st.markdown(edge_ui.CSS, unsafe_allow_html=True)
 # Authentication gate. Password is never printed or placed in a URL.
 # Use a form so the app only checks the password after an explicit submit.
 # Trim accidental whitespace from the Streamlit secret/input, which commonly
@@ -47,11 +59,10 @@ if not configured_password:
     st.stop()
 
 if not st.session_state.get("edge_authenticated", False):
-    st.markdown("## 🏀 NBA EDGE AI")
-    st.caption("SECURE PLAYER PROJECTION WORKSPACE")
+    st.markdown(edge_ui.LOGIN, unsafe_allow_html=True)
     with st.form("edge_login_form", clear_on_submit=False):
-        entry = st.text_input("APP PASSWORD", type="password", key="edge_password_entry")
-        submitted = st.form_submit_button("Unlock NBA Edge", width="stretch")
+        entry = st.text_input("Password", type="password", key="edge_password_entry", placeholder="Enter your password")
+        submitted = st.form_submit_button("Unlock NBA Edge", type="primary", width="stretch")
     if submitted:
         supplied_password = str(entry or "").strip()
         if hmac.compare_digest(supplied_password.encode("utf-8"), configured_password.encode("utf-8")):
@@ -59,6 +70,7 @@ if not st.session_state.get("edge_authenticated", False):
             st.rerun()
         else:
             st.error("That password didn't match. Check the APP_PASSWORD value in Streamlit Secrets.")
+    st.markdown('<div class="login-foot">🔒 Private app · Only people with the password can get in</div>', unsafe_allow_html=True)
     st.stop()
 
 
@@ -95,15 +107,25 @@ def fetch_odds(key: str):
     return payload, datetime.now(CT), response.headers.get("x-requests-remaining")
 
 
-NAV = ["Today", "Players", "Matchups", "Injuries", "Scenarios", "Results", "Settings", "Slip checker"]
+NAV = {"Today": "home", "Players": "groups", "Matchups": "swords", "Injuries": "medical_services",
+       "Scenarios": "tune", "Results": "monitoring", "Settings": "settings", "Slip checker": "receipt_long"}
 if st.session_state.get("edge_nav") not in NAV:
     st.session_state.edge_nav = "Today"
 page = st.session_state.edge_nav
-with st.popover(f"☰  {page}"):
-    for name in NAV:
-        if st.button(name, key=f"menu_{name}", width="stretch"):
-            st.session_state.edge_nav = name
-            st.rerun()
+with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", key="topbar"):
+    st.markdown('<div class="brand"><div class="ball"></div><div><b>NBA EDGE <span>AI</span></b><br>'
+                f'<small>{page} · {VERSION}</small></div></div>', unsafe_allow_html=True, width="content")
+    with st.container(key=f"nav_{page}_{st.session_state.get('edge_nav_n', 0)}", width="content"):  # new key closes the menu
+        with st.popover("☰"):
+            for name, icon in NAV.items():
+                if st.button(name, key=f"menu_{name}", icon=f":material/{icon}:", width="stretch",
+                             type="primary" if name == page else "secondary"):
+                    st.session_state.edge_nav = name
+                    st.session_state.edge_nav_n = st.session_state.get("edge_nav_n", 0) + 1
+                    st.rerun()
+            if st.button("Lock app", key="menu_lock", icon=":material/lock:", width="stretch"):
+                st.session_state.edge_authenticated = False
+                st.rerun()
 today = datetime.now(CT).date()
 
 if page == "Slip checker":
@@ -126,8 +148,6 @@ else:
             st.session_state[schedule_key] = True
             st.rerun()
     else:
-        if st.button("Refresh NBA schedule", key="edge_refresh_schedule", width="stretch"):
-            clear_provider_cache()
         try:
             with st.spinner("Loading NBA schedule..."):
                 schedule_rows = games_for_date(day.isoformat())
@@ -140,4 +160,7 @@ else:
     # Optional sportsbook odds are intentionally not fetched automatically.
     if schedule_events is not None or st.session_state[schedule_key] is None:
         edge_ui.render(schedule_events or [], day, page)
+    if st.session_state[schedule_key] and st.button("Refresh games, injuries and stats", key="edge_refresh_schedule", width="stretch"):
+        clear_provider_cache()
+        st.rerun()
 

@@ -1,7 +1,7 @@
 """Usage, rest, opponent-defense adjustment, confidence and backtest."""
 from datetime import date
 from statistics import mean, pstdev
-from core import STATS, minutes
+from core import STATS, minutes, name_key
 from engine import baseline
 
 MAIN = ("pts", "reb", "ast")
@@ -95,6 +95,32 @@ def backtest(logs, last=10):
              "Bias": round(mean(m), 2), "Tests": len(m)} for s, (m, n) in errors.items() if m]
 
 
+def backtest_detail(logs, last=10):
+    """One row per tested player game: error by stat plus the situation it was played in."""
+    teams = {}
+    for pid, games in logs.items():
+        for g in games:
+            if minutes(g) > 0:
+                t = teams.setdefault(g["team"].get("id"), {})
+                t.setdefault(pid, {})[g["game"]["id"]] = minutes(g)
+    keys = {team: sorted((p for p in group if len(group[p]) >= 5),
+                         key=lambda p: -sum(group[p].values()) / len(group[p]))[:3] for team, group in teams.items()}
+    out = []
+    for pid, games in logs.items():
+        played = [g for g in games if minutes(g) > 0]
+        for i in range(min(last, len(played) - 5)):
+            game, past = played[i], played[i + 1:]
+            base = baseline(past)
+            team = game["team"].get("id")
+            row = {"date": game["game"]["date"],
+                   "rest": (date.fromisoformat(game["game"]["date"]) - date.fromisoformat(past[0]["game"]["date"])).days,
+                   "star_out": any(game["game"]["id"] not in teams[team][p] for p in keys.get(team, []) if p != pid)}
+            for s in ("PTS", "REB", "AST", "PRA"):
+                row[s] = sum(base["rates"][k.upper()] for k in STATS[s]) * base["minutes"] - sum(game[k] for k in STATS[s])
+            out.append(row)
+    return out
+
+
 def _totals(games):
     mins = sum(minutes(g) for g in games)
     return {k: sum(g[k] for g in games) / mins for k in (*MAIN, "fga")}
@@ -155,3 +181,41 @@ def teammate_out(rows, logs, team_ids, out):
             for combo, keys in STATS.items():
                 block[combo] = sum(block[k.upper()] for k in keys)
     return rows
+
+
+def stale(logs, ids, team_id):
+    """Players who have not appeared in any of this team's last five games."""
+    dates = sorted({g["game"]["date"] for p in ids for g in logs.get(p, []) if g["team"].get("id") == team_id}, reverse=True)
+    if len(dates) < 5:
+        return set()
+    return {p for p in ids if max((g["game"]["date"] for g in logs.get(p, []) if minutes(g) > 0), default="") < dates[4]}
+
+
+def apply_injuries(players, logs, report, manual):
+    """Statuses from the injury report and recent games. The user's own settings win."""
+    statuses, notes = {}, {}
+    for team_id in {p["team"]["id"] for p in players}:
+        group = [p for p in players if p["team"]["id"] == team_id]
+        missing = stale(logs, [p["id"] for p in group], team_id)
+        listed = report.get(group[0]["team"].get("full_name"), {})
+        for p in group:
+            pid = p["id"]
+            entry = listed.get(name_key(f"{p['first_name']} {p['last_name']}"))
+            if entry:
+                notes[pid] = entry["note"]
+                statuses[pid] = "long-term out" if entry["status"] == "out" and pid in missing else entry["status"]
+            elif pid in missing:
+                statuses[pid] = "not playing"
+    return {**statuses, **manual}, notes
+
+
+def projected_starters(rows, last_game):
+    """Last game's starters who are available, filled up to five by expected minutes."""
+    available = {r["player"]["id"]: r["minutes"] for r in rows if r["minutes"] > 0}
+    picked = [p for p in last_game if p in available][:5]
+    for pid in sorted(available, key=available.get, reverse=True):
+        if len(picked) >= 5:
+            break
+        if pid not in picked:
+            picked.append(pid)
+    return picked

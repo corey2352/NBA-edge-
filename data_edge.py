@@ -6,6 +6,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 import requests
 import streamlit as st
+from core import name_key
 
 ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
@@ -281,5 +282,105 @@ def defensive_logs(team_ids: tuple, season: int, limit: int = 15):
 
 
 def clear_provider_cache():
-    for fn in (_odds_board, teams, roster, _player_log, defensive_logs):
+    for fn in (todays_starters, injury_report, _odds_board, teams, roster, _player_log, defensive_logs):
         fn.clear()
+
+
+def rank_defense(entries) -> dict:
+    """entries: (position, log row). Returns {position: {team_id: {stat: (allowed per game, rank)}}}.
+    Rank 1 allows the least (toughest), 30 the most."""
+    totals, games = {}, {}
+    for group, row in entries:
+        game, mine = row["game"], row["team"].get("id")
+        opponent = game["visitor_team_id"] if game["home_team_id"] == mine else game["home_team_id"]
+        if not opponent or _number(row["min"]) <= 0:
+            continue
+        games.setdefault(opponent, set()).add(game["id"])
+        bucket = totals.setdefault(group, {}).setdefault(opponent, {"PTS": 0, "REB": 0, "AST": 0})
+        for stat in bucket:
+            bucket[stat] += row[stat.lower()]
+    result = {}
+    for group, by_team in totals.items():
+        for stat in ("PTS", "REB", "AST"):
+            ordered = sorted(by_team, key=lambda t: by_team[t][stat] / len(games[t]))
+            for rank, team in enumerate(ordered, 1):
+                result.setdefault(group, {}).setdefault(team, {})[stat] = (by_team[team][stat] / len(games[team]), rank)
+    return result
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def league_defense(season: int) -> dict:
+    players = roster(tuple(TEAM_BY_ID), season)
+
+    def one(player):
+        letters = str(player["position"]).upper()
+        group = "C" if letters == "C" else "G" if "G" in letters else "F" if "F" in letters else None
+        try:
+            return group, _player_log(player["id"], season), False
+        except ProviderError:
+            return group, [], True
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(one, players))
+    failed = sum(bad for _, _, bad in results)
+    if failed > len(players) * 0.05:  # partial data would give wrong ranks
+        raise ProviderError("incomplete", f"ESPN: {failed} of {len(players)} player logs failed. Try again shortly.")
+    return rank_defense((group, row) for group, rows, _ in results if group for row in rows)
+
+
+def parse_injuries(payload) -> dict:
+    """{team name: {player name key: {name, status, note}}} from ESPN's injury feed."""
+    teams_list = payload.get("injuries") if isinstance(payload, dict) else None
+    if not isinstance(teams_list, list):
+        raise ProviderError("invalid_schema", "ESPN: injury report format was not recognised.")
+    report, total, parsed = {}, 0, 0
+    for team in teams_list:
+        for item in team.get("injuries") or []:
+            total += 1
+            name = (item.get("athlete") or {}).get("displayName")
+            listed = str(item.get("status") or "")
+            if not name or not listed:
+                continue
+            parsed += 1
+            low = listed.lower()
+            status = "out" if any(w in low for w in ("out", "doubtful", "suspen")) else "questionable"
+            report.setdefault(_team_name(team.get("displayName")), {})[name_key(name)] = {
+                "name": name, "status": status, "note": f"{listed}. {item.get('shortComment') or ''}".strip()}
+    if total and not parsed:
+        raise ProviderError("invalid_schema", "ESPN: injury report entries could not be read.")
+    return report
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def injury_report() -> tuple:
+    return parse_injuries(_fetch("ESPN", f"{ESPN_SITE}/injuries")), datetime.now(CT)
+
+
+def parse_starters(payload):
+    """{ESPN team code: [athlete ids marked as starters]} from a game summary. Empty before lineups post."""
+    out = {}
+    for block in (((payload or {}).get("boxscore") or {}).get("players") or []):
+        code = str((block.get("team") or {}).get("abbreviation", ""))
+        code = FROM_ESPN.get(code, code)
+        ids = [int(a["athlete"]["id"]) for s in block.get("statistics") or [] for a in s.get("athletes") or []
+               if a.get("starter") and str((a.get("athlete") or {}).get("id", "")).isdigit()]
+        if ids:
+            out[code] = ids
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def todays_starters(day: str, home_code: str):
+    """Confirmed starters for one of today's games, or {} if ESPN has not posted them."""
+    board = _fetch("ESPN", f"{ESPN_SITE}/scoreboard", {"dates": day.replace("-", "")})
+    for event in (board or {}).get("events") or []:
+        for comp in event.get("competitions") or []:
+            codes = [str((c.get("team") or {}).get("abbreviation", "")) for c in comp.get("competitors") or []]
+            if home_code in [FROM_ESPN.get(c, c) for c in codes]:
+                return parse_starters(_fetch("ESPN", f"{ESPN_SITE}/summary", {"event": event.get("id")}))
+    return {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def game_starters(event_id: str):
+    return parse_starters(_fetch("ESPN", f"{ESPN_SITE}/summary", {"event": event_id}))

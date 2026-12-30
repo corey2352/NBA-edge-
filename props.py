@@ -12,10 +12,11 @@ MARKETS = {"PTS": "player_points", "REB": "player_rebounds", "AST": "player_assi
 
 
 @st.cache_data(ttl=1800, show_spinner="Loading player lines")
-def fetch_props(key, event_id, market):
+def fetch_props(key, event_id, market, books=None):
+    """books: a single bookmaker such as prizepicks or underdog; default is US sportsbooks."""
     r = requests.get(
         f"https://api.the-odds-api.com/v4/sports/basketball_nba/events/{event_id}/odds",
-        params={"apiKey": key, "regions": "us", "markets": market}, timeout=20)
+        params={"apiKey": key, "markets": market, **({"bookmakers": books} if books else {"regions": "us"})}, timeout=20)
     if not r.ok:
         raise RuntimeError(f"Odds provider returned {r.status_code}")
     return r.json()

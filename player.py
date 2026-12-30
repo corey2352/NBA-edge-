@@ -1,15 +1,32 @@
-"""Hit rates with a line selector, shot zones and the matchup verdict."""
+"""Player page: line selector, hit rates, game chart, shot chart and rebound/assist leaders."""
+import base64
 from datetime import date
-import altair as alt
+from html import escape
 import streamlit as st
 import cards
 import shots
 from core import STATS, minutes
 from data_edge import ProviderError, league_defense, logs
 
+VERSION = "v15"
+SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
+CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN"]
+SPANS = {"L5": 5, "L10": 10, "L15": 15, "L20": 20, "Season": None}
+
 
 def value(g, stat):
-    return minutes(g) if stat == "MIN" else sum(g[k] for k in STATS[stat])
+    if stat == "MIN":
+        return minutes(g)
+    if stat == "3PM":
+        return g.get("fg3m") or 0
+    return sum(g[k] for k in STATS[stat])
+
+
+def projection(r, stat):
+    """None when the model does not project this stat."""
+    if r["status"] in ("out", "long-term out", "not playing"):
+        return None
+    return r["minutes"] if stat == "MIN" else r["stats"].get(stat)
 
 
 def with_rest(games):
@@ -21,10 +38,10 @@ def with_rest(games):
     return out
 
 
-def verdict(projection, line, defense_rank, zone_rank):
+def verdict(projected, line, defense_rank, zone_rank):
     """Rank 1 is toughest, 30 weakest."""
     ranks = [x for x in (defense_rank, zone_rank) if x is not None]
-    if projection <= line:
+    if projected <= line:
         return "red", "Not an over: projection is at or under the line"
     if not ranks:
         return "orange", "Projected over, matchup not loaded"
@@ -35,16 +52,58 @@ def verdict(projection, line, defense_rank, zone_rank):
     return "orange", "Projected over, average matchup"
 
 
-def render(r, season, opponent, names):
-    p, pid = r["player"], r["player"]["id"]
+def opponent_of(g, names):
+    home = g["game"]["home_team_id"] == g["team"]["id"]
+    other = g["game"]["visitor_team_id"] if home else g["game"]["home_team_id"]
+    return ("" if home else "@") + str(names.get(other, ""))
+
+
+def bar_chart(games, stat, line, names):
+    """games are oldest first."""
+    values = [value(g, stat) for g in games]
+    top = max(values + [line, 1]) * 1.15
+    bars = ""
+    for g, v in zip(games, values):
+        color = "linear-gradient(#1fd69a,#0e8f63)" if v > line else "linear-gradient(#ff5a5a,#b83232)"
+        bars += ('<div style="flex:1;min-width:34px;display:flex;flex-direction:column;align-items:center">'
+                 '<div style="height:170px;width:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">'
+                 f'<div style="font-size:.75rem;color:{"#2ee6a0" if v > line else "#ff6b6b"}">{v:g}</div>'
+                 f'<div class="bar" style="height:{150 * v / top:.0f}px;width:86%;background:{color};border-radius:6px 6px 0 0"></div></div>'
+                 f'<div style="font-size:.62rem;color:#8fa3c4;text-align:center;line-height:1.2;padding-top:3px">{g["game"]["date"][5:].replace("-", "/")}'
+                 f'<br>{escape(opponent_of(g, names))}</div></div>')
+    # The dashed line sits on the same 150px scale as the bars, which end 170px from the top of each column.
+    mark = 170 - 150 * line / top
+    return ('<div style="overflow-x:auto;background:#0b1426;border:1px solid #223457;border-radius:14px;padding:8px 4px">'
+            f'<div style="position:relative;display:flex;gap:3px;min-width:{37 * len(games)}px">{bars}'
+            f'<div style="position:absolute;left:0;right:0;top:{mark:.0f}px;border-top:2px dashed #cbd5e1"></div></div></div>')
+
+
+def hit_rates(r, season, opponent, names, book_line=None):
+    """Draws the stat tabs, line selector, hit rate tiles and chart. Returns (stat, line, book line)."""
+    pid = r["player"]["id"]
     current = with_rest([g for g in r["base"]["splits"]["Season"] if minutes(g) > 0])
-    previous = with_rest([g for g in logs((pid,), season - 1).get(pid, []) if minutes(g) > 0]) if st.toggle(
-        "Include last season in H2H", key="edge_prev") else []
-    stat = st.segmented_control("Stat", ["MIN", *STATS], default="PTS", key="edge_stat") or "PTS"
-    projected = r["minutes"] if stat == "MIN" else r["stats"][stat]
-    line = st.number_input("Line", value=int(projected) + .5, step=1.0, key=f"edge_line_{pid}_{stat}")
-    venue = st.segmented_control("Venue", ["All", "Home", "Away"], default="All", key="edge_venue") or "All"
-    rest = st.segmented_control("Days of rest", ["Any", "0", "1", "2+"], default="Any", key="edge_rest") or "Any"
+    stat = st.segmented_control("Stat", CHOICES, default="PTS", key="edge_stat", label_visibility="collapsed") or "PTS"
+    projected = projection(r, stat)
+    st.segmented_control("Line source", list(SOURCES), default="Sportsbooks", key="edge_source")
+    book, note = (None, "Sportsbooks do not offer a line for this stat here.")
+    if book_line:
+        book, note = book_line(stat)
+    average = [value(g, stat) for g in current[:10]]
+    start = float(book) if book is not None else int(sum(average) / len(average) if average else 0) + .5
+    line = st.number_input("LINE (tap − or + to change)", min_value=0.0, value=start, step=1.0, format="%.1f",
+                           key=f"edge_line_{pid}_{stat}_{st.session_state.get('edge_source')}_{book}")
+    st.caption(note if book is not None else f"{note} The starting number is from his last 10 games, NOT a sportsbook line.")
+
+    with st.expander("Filters: home/away, days of rest, last season"):
+        venue = st.segmented_control("Venue", ["All", "Home", "Away"], default="All", key="edge_venue") or "All"
+        rest = st.segmented_control("Days of rest", ["Any", "0", "1", "2+"], default="Any", key="edge_rest") or "Any"
+        use_previous = st.toggle("Include last season in H2H", value=True, key="edge_prev")
+    previous = []
+    if use_previous:
+        try:
+            previous = with_rest([g for g in logs((pid,), season - 1).get(pid, []) if minutes(g) > 0])
+        except ProviderError:
+            st.caption("Last season's games could not be loaded, so H2H shows this season only.")
 
     def keep(g):
         home = g["game"]["home_team_id"] == g["team"]["id"]
@@ -52,64 +111,170 @@ def render(r, season, opponent, names):
         return (venue == "All" or home == (venue == "Home")) and (
             rest == "Any" or (days is not None and (days >= 2 if rest == "2+" else days == int(rest))))
 
-    def versus(g):
-        return opponent in (g["game"]["home_team_id"], g["game"]["visitor_team_id"])
-
     pool = [g for g in current if keep(g)]
-    spans = [("L5", pool[:5]), ("L10", pool[:10]), ("L15", pool[:15]), ("L20", pool[:20]), ("Season", pool),
-             ("H2H", [g for g in current + previous if keep(g) and versus(g)])]
+    h2h = [g for g in current + previous if keep(g) and opponent in (g["game"]["home_team_id"], g["game"]["visitor_team_id"])]
+    spans = [(label, pool[:n]) for label, n in SPANS.items()] + [("H2H", h2h)]
     tiles = ""
     for label, games in spans:
         values = [value(g, stat) for g in games]
         rate = round(100 * sum(v > line for v in values) / len(values)) if values else None
         color = cards.GREEN if rate is not None and rate >= 57 else cards.RED if rate is not None and rate <= 43 else cards.AMBER
-        text = "—" if rate is None else f"{rate}%"
-        average = "—" if not values else f"{sum(values) / len(values):.1f}"
-        tiles += (f'<div style="{cards.PANEL};margin:0;padding:6px;text-align:center"><b>{label}</b><br>'
-                  f'<span style="color:{color}">HR {text}</span><br><small>Avg {average} · {len(values)}G</small></div>')
-    st.markdown(f'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px">{tiles}</div>', unsafe_allow_html=True)
+        mean = "—" if not values else f"{sum(values) / len(values):.1f}"
+        tiles += (f'<div class="tile"><b>{label}</b><br><b style="color:{color};font-size:1.1rem">HR {"—" if rate is None else f"{rate}%"}</b>'
+                  f'<br><small>Avg {mean} · {len(values)}G</small></div>')
+    st.markdown(f'<div class="g3">{tiles}</div>', unsafe_allow_html=True)
 
-    chart = [{"game": f"{g['game']['date'][5:]} {names.get(g['game']['visitor_team_id'] if g['game']['home_team_id'] == g['team']['id'] else g['game']['home_team_id'], '')}",
-              "value": value(g, stat)} for g in reversed(pool[:15])]
-    if chart:
-        base = alt.Chart(alt.Data(values=chart)).encode(x=alt.X("game:N", sort=None, title=None), y=alt.Y("value:Q", title=stat))
-        bars = base.mark_bar().encode(color=alt.condition(f"datum.value > {line}", alt.value(cards.GREEN), alt.value(cards.RED)))
-        rule = alt.Chart(alt.Data(values=[{"line": line}])).mark_rule(strokeDash=[6, 4], color="#cbd5e1").encode(y="line:Q")
-        st.altair_chart(bars + base.mark_text(dy=-6, color="#f8fafc").encode(text="value:Q") + rule, width="stretch")
+    span = st.segmented_control("Chart games", [*SPANS, "H2H"], default="L10", key="edge_span") or "L10"
+    shown = dict(spans)[span][:30]
+    if shown:
+        st.markdown(bar_chart(list(reversed(shown)), stat, line, names), unsafe_allow_html=True)
+        keys = (("MIN", minutes), ("FGA", lambda g: g.get("fga") or 0), ("3PA", lambda g: g.get("fg3a") or 0),
+                ("FTA", lambda g: g.get("fta") or 0), ("REB", lambda g: g["reb"]), ("AST", lambda g: g["ast"]))
+        cells = "".join(f'<div class="tile"><small>{k}</small><br><b>{sum(map(f, shown)) / len(shown):.1f}</b></div>' for k, f in keys)
+        st.caption(f"Supporting stats, average of the {len(shown)} games charted")
+        st.markdown(f'<div class="g3">{cells}</div>', unsafe_allow_html=True)
+    else:
+        st.info("No games match this choice.")
+    return stat, line, book
 
-    st.markdown("#### Matchup and shot zones")
-    if st.button("Load matchup and shot zones (first time is slow)", key="edge_zones", width="stretch"):
+
+GOOD, FAIR, BAD, NONE = "#22c55e", "#facc15", "#ef4444", "#52617d"
+POINT_STATS = ("PTS", "PRA", "PR", "PA", "3PM")
+
+
+def zone_color(rank, over, attempts):
+    """Green: soft defense there AND he is projected over the line. Red: tough defense there."""
+    if rank is None or over is None or not attempts:
+        return NONE
+    if rank <= 10:
+        return BAD
+    return GOOD if rank >= 16 and over else FAIR
+
+
+def court(zones, ranks, over):
+    """Half court as an image. Color = good or bad for the line; label = share, FG% and opponent rank."""
+    by_name = {z["Zone"]: z for z in zones}
+    rank_of = {z: (ranks or {}).get(z, (None, None))[1] for z in shots.ZONES}
+    fill = {z: zone_color(rank_of[z], over, by_name.get(z, {}).get("Attempts/game")) for z in shots.ZONES}
+
+    def tag(x, y, name, title):
+        z, rank = by_name.get(name, {}), rank_of[name]
+        made = f'{z.get("FG%", 0)}% FG' if z.get("Attempts/game") else "no shots"
+        return (f'<rect x="{x - 33}" y="{y - 31}" width="66" height="62" rx="10" fill="#0b1426" opacity=".88"/>'
+                f'<text x="{x}" y="{y - 18}" font-size="10" fill="#8fa3c4">{title}</text>'
+                f'<text x="{x}" y="{y - 2}" font-size="14" font-weight="bold" fill="#fff">{made}</text>'
+                f'<text x="{x}" y="{y + 12}" font-size="10" fill="#cbd5e1">{z.get("Share of points", 0)}% of pts</text>'
+                f'<text x="{x}" y="{y + 25}" font-size="10" fill="#cbd5e1">{f"DEF #{rank}" if rank else "no rank"}</text>')
+
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 330" font-family="Arial" text-anchor="middle">'
+           f'<rect x="2" y="2" width="396" height="326" rx="16" fill="{fill["Above break 3"]}" stroke="#000" stroke-width="3"/>'
+           f'<path d="M60 328V180A140 140 0 0 1 340 180V328Z" fill="{fill["Mid-range"]}" stroke="#000" stroke-width="3"/>'
+           f'<rect x="2" y="236" width="58" height="92" fill="{fill["Corner 3"]}" stroke="#000" stroke-width="3"/>'
+           f'<rect x="340" y="236" width="58" height="92" fill="{fill["Corner 3"]}" stroke="#000" stroke-width="3"/>'
+           f'<rect x="135" y="160" width="130" height="168" fill="{fill["Paint"]}" stroke="#000" stroke-width="3"/>'
+           f'<path d="M160 328V292A40 40 0 0 1 240 292V328Z" fill="{fill["At rim"]}" stroke="#000" stroke-width="3"/>'
+           + tag(200, 38, "Above break 3", "3PT top") + tag(200, 116, "Mid-range", "Mid") + tag(200, 202, "Paint", "Paint")
+           + tag(200, 291, "At rim", "Rim") + tag(36, 279, "Corner 3", "Corners") + "</svg>")
+    return f'<img class="court" style="width:100%" src="data:image/svg+xml;base64,{base64.b64encode(svg.encode()).decode()}">'
+
+
+def shot_chart(r, season, opponent, opponent_code, stat, line):
+    p, pid = r["player"], r["player"]["id"]
+    current = [g for g in r["base"]["splits"]["Season"] if minutes(g) > 0]
+    st.markdown("#### Shot chart")
+    if not st.session_state.get("edge_zone_on") and st.button(f"Color the chart: load {opponent_code} defense (first time is slow)",
+                                                            key="edge_zones", type="primary", width="stretch"):
         st.session_state.edge_zone_on = True
-    ranks = zones = defense = None
-    if st.session_state.get("edge_zone_on"):
-        try:
-            with st.spinner("Reading ESPN play-by-play"):
-                zones = shots.player_zones(pid, current)
+    zones, defense, ranks = None, {}, {}
+    try:
+        with st.spinner("Reading ESPN play-by-play"):
+            zones = shots.player_zones(pid, current)
+            if st.session_state.get("edge_zone_on"):
                 defense = shots.defense_zones(season).get(opponent, {})
                 ranks = league_defense(season)
-        except ProviderError as exc:
-            st.error(str(exc))
+    except ProviderError as exc:
+        st.error(str(exc))
     letters = str(p.get("position", "")).upper()
     group = "C" if letters == "C" else "G" if "G" in letters else "F"
-    found = (ranks or {}).get(group, {}).get(opponent, {})
+    found = ranks.get(group, {}).get(opponent, {})
     used = [found[k.upper()][1] for k in STATS.get(stat, ()) if k.upper() in found]
     zone_rank = None
-    if zones:
+    if zones and any(z["Attempts/game"] for z in zones):
+        projected = projection(r, stat)
+        if stat == "3PM" and r["status"] not in ("out", "long-term out", "not playing"):
+            last = [value(g, stat) for g in current[:10]]
+            projected = sum(last) / len(last) if last else None
+        over = None if stat not in POINT_STATS or projected is None else projected > line
+        st.markdown(court(zones, defense, over), unsafe_allow_html=True)
+        if stat not in POINT_STATS:
+            st.caption("This chart is about scoring, so it is only colored for points and threes.")
+        elif not defense:
+            st.caption("Grey until the opponent's defense is loaded.")
+        else:
+            st.caption(f"GREEN: soft defense there and {'he is' if over else 'would need him'} projected over {line:g}. "
+                       "YELLOW: average, or soft but not projected over. RED: tough defense there.")
+        st.caption(f"FG% and share of his field-goal points are from his last 10 games. DEF # is {opponent_code}'s rank, 1 is hardest.")
         primary = max(zones, key=lambda z: z["Share of points"])["Zone"]
         if stat in ("PTS", "PRA", "PR", "PA"):
-            zone_rank = (defense or {}).get(primary, (None, None))[1]
-        for z in zones:
-            z["Opp rank"] = (defense or {}).get(z["Zone"], (None, None))[1]
-        colored = [{**z, "color": "#94a3b8" if z["Opp rank"] is None else cards.RED if z["Opp rank"] <= 10
-                    else cards.GREEN if z["Opp rank"] >= 21 else cards.AMBER} for z in zones]
-        bars = alt.Chart(alt.Data(values=colored)).mark_bar().encode(
-            y=alt.Y("Zone:N", sort=list(shots.ZONES), title=None), x=alt.X("Share of points:Q", title="Share of his field-goal points (%)"),
-            color=alt.Color("color:N", scale=None))
-        st.altair_chart(bars, width="stretch")
-        st.dataframe(zones, hide_index=True, width="stretch")
-        st.caption(f"Primary zone: {primary}. Red is a tough defense there, green is soft. Rank 1 is toughest.")
-    rank = None if not used or stat == "MIN" else round(sum(used) / len(used))
+            zone_rank = defense.get(primary, (None, None))[1]
+        rows = "".join(f'<tr><td>{z["Zone"]}</td><td>{z["Attempts/game"]}</td><td>{z["FG%"]}%</td><td>{z["Share of points"]}%</td>'
+                       f'<td><span style="background:{zone_color(defense.get(z["Zone"], (None, None))[1], over, z["Attempts/game"])};color:#06120a;border-radius:6px;padding:2px 8px">'
+                       f'{defense.get(z["Zone"], (None, None))[1] or "N/A"}</span></td></tr>' for z in zones)
+        st.markdown(f'<div class="nx"><table><tr><th>Zone</th><th>Shots</th><th>FG%</th><th>Share</th><th>Opp</th></tr>{rows}</table></div>',
+                    unsafe_allow_html=True)
+    else:
+        st.info("No shot locations found for his recent games.")
+    scoring_types(pid, current, defense, opponent_code, stat, line, projection(r, stat))
+    projected = projection(r, stat)
+    if projected is None:
+        return
+    rank = round(sum(used) / len(used)) if used else None
     color, text = verdict(projected, line, rank, zone_rank)
     st.markdown(f"### :{color}[{text}]")
-    st.caption(f"Projected {projected:.1f} vs line {line:g}. Defense rank {rank or '—'}, primary zone rank {zone_rank or '—'}. "
+    st.caption(f"Projected {projected:.1f} vs line {line:g}. Position defense rank {rank or '—'}, primary zone rank {zone_rank or '—'}. "
                "A rating, not a guarantee.")
+
+
+def scoring_types(pid, current, defense, opponent_code, stat, line, projected):
+    st.markdown("#### How he scores")
+    try:
+        rows = shots.player_how(pid, current)
+    except ProviderError as exc:
+        st.error(str(exc))
+        return
+    if not rows:
+        st.info("No scoring plays found for his recent games.")
+        return
+    over = None if stat not in POINT_STATS or projected is None else projected > line
+    body = ""
+    for row in rows:
+        rank = defense.get(row["Type"], (None, None))[1]
+        body += (f'<tr><td>{row["Type"]}</td><td>{row["Points"]:.1f} ({row["Share"]}%)</td><td>'
+                 f'<span style="background:{zone_color(rank, over, row["Points"])};color:#06120a;border-radius:6px;padding:2px 8px">{rank or "N/A"}</span></td></tr>')
+    st.markdown(f'<div class="nx"><table><tr><th>Type</th><th>Points</th><th>{opponent_code} rank</th></tr>{body}</table></div>', unsafe_allow_html=True)
+    st.caption("Points per game, last 10. Sorted from ESPN's shot descriptions, so these are my own groups, not PickFinder's "
+               "play types. Green is good for your line, red is tough defense, 1 is hardest.")
+
+
+def leaders(players, hist, team_id):
+    """Per game rebounds and assists with each player's share of his team's total in games he played."""
+    mine = [p for p in players if (p.get("team") or {}).get("id") == team_id]
+    totals = {}
+    for p in mine:
+        for g in hist.get(p["id"], []):
+            if g["team"].get("id") == team_id:
+                t = totals.setdefault(g["game"]["id"], {"reb": 0, "ast": 0})
+                t["reb"] += g["reb"]
+                t["ast"] += g["ast"]
+    out = []
+    for p in mine:
+        games = [g for g in hist.get(p["id"], []) if minutes(g) > 0 and g["team"].get("id") == team_id][:10]
+        if len(games) < 3:
+            continue
+        row = {"player": p}
+        for k in ("reb", "ast"):
+            team = sum(totals[g["game"]["id"]][k] for g in games)
+            row[k] = sum(g[k] for g in games) / len(games)
+            row[k + "_share"] = 100 * sum(g[k] for g in games) / team if team else 0
+        out.append(row)
+    return out

@@ -1,6 +1,6 @@
 """Pure logic: no network, no UI."""
 from datetime import datetime
-from statistics import median
+from statistics import median, median_low, multimode
 from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
@@ -100,7 +100,7 @@ def parse_props(event, market):
                 for o in m["outcomes"]:
                     if o["name"] == "Over":
                         lines.setdefault(o["description"], []).append(o["point"])
-    return {player: median(points) for player, points in lines.items()}
+    return {player: median_low(multimode(points)) for player, points in lines.items()}
 
 
 
@@ -150,3 +150,11 @@ def normalize_nba_game(row):
 
 # Backward-compatible alias for old tests and external integrations.
 normalize_bdl_game = normalize_nba_game
+
+
+def name_key(name):
+    """One spelling for matching names across ESPN and sportsbooks."""
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode().lower()
+    words = "".join(c if c.isalnum() or c == " " else "" if c in ".'" else " " for c in text).split()
+    return " ".join(w for w in words if w not in ("jr", "sr", "ii", "iii", "iv", "v"))

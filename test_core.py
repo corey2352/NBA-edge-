@@ -32,10 +32,10 @@ def test_check_leg_sides_and_small_sample():
     assert check_leg(logs + [{"pts": 0, "reb": 0, "ast": 0, "min": "00"}], "PRA", 30.5, "over")[3] == 12
 
 
-def test_parse_props_takes_median_over_line():
+def test_parse_props_takes_a_real_offered_line():
     books = [{"markets": [{"key": "player_points", "outcomes": [
         {"name": "Over", "description": "P", "point": x}]}]} for x in (20.5, 22.5)]
-    assert parse_props({"bookmakers": books}, "player_points") == {"P": 21.5}
+    assert parse_props({"bookmakers": books}, "player_points") == {"P": 20.5}
 
 
 def test_projection_and_hit_rate():

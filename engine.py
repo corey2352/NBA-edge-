@@ -162,14 +162,38 @@ def _combos(stats):
     return {s: sum(stats[k.upper()] for k in keys) for s, keys in STATS.items()}
 
 
+OUT = ('out', 'long-term out', 'not playing')
+
+
+def rotation_minutes(raw, vacated, caps):
+    """Keep each player's usual minutes. Only minutes left by injured players are shared out,
+    at most +8 each. If the roster adds up to more than 240, the bench gives up the most."""
+    result = {k: min(v, caps.get(k, 48)) for k, v in raw.items()}
+    spare = min(vacated, max(0.0, 240 - sum(result.values())))
+    room = {k: max(0.0, min(8.0, caps.get(k, 48) - v, max(v, 40) - v)) for k, v in result.items()}
+    total_room = sum(room.values())
+    if total_room:
+        share = min(1.0, spare / total_room)
+        for k in result:
+            result[k] += room[k] * share
+    excess = sum(result.values()) - 240
+    while excess > 1e-9:  # bench players give up more than starters; equal players share equally
+        weights = {k: max(1.0, 36 - v) for k, v in result.items() if v > 0}
+        total = sum(weights.values())
+        for k, weight in weights.items():
+            result[k] -= min(result[k], excess * weight / total)
+        excess = sum(result.values()) - 240
+    return result
+
+
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
     bases = {p['id']: baseline(logs.get(p['id'], [])) for p in players}
-    active = [p for p in players if statuses.get(p['id'], 'active') != 'out']
+    active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}
-    normal = allocate(raw, 240, caps)
+    normal = rotation_minutes(raw, sum(bases[p['id']]['minutes'] for p in players if statuses.get(p['id']) == 'out'), caps)
     rank = sorted(active, key=lambda p: bases[p['id']]['minutes'], reverse=True)
     starters = {p['id'] for p in rank[:5] if bases[p['id']]['n']}
     missing = [p['id'] for p in players if statuses.get(p['id']) == 'out']
