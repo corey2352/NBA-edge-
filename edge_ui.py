@@ -1,9 +1,11 @@
 """Mobile-first NBA Edge interface using reusable Streamlit components and shared styling."""
+import json
 from collections import Counter
 from datetime import datetime, timedelta
 import altair as alt
 import streamlit as st
 import cards
+import picks
 import player
 import shots
 import model
@@ -14,7 +16,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v37"
+VERSION = "v38"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -225,6 +227,13 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
             model.apply_zones(out[tid], ctx.get('zone_points') or {}, zones.get(ctx['tids'][1 - idx]), averages)
         model.limit_matchup(out[tid], before)
         model.apply_blowout_risk(out[tid], game.get('spread'))
+        for r in out[tid]:
+            r['learned'] = learned = {s: (ctx.get('learned') or {}).get(s, 0.0) for s in MAIN[:3]}
+            for block in [r['stats'], *r['scenarios'].values()]:
+                for s, change in learned.items():
+                    block[s] *= 1 + change
+                for combo, keys in STATS.items():
+                    block[combo] = sum(block[k.upper()] for k in keys)
         rates = model.usage(team_hist, ids)
         for r in out[tid]:
             r['usage'] = rates.get(r['player']['id'])
@@ -320,6 +329,8 @@ def _prepare(event, today):
     restrictions = dict(st.session_state.setdefault('edge_caps', {}))
     ctx.update(statuses=statuses, notes=notes, restrictions=restrictions,
                back=model.returners(ctx['players'], ctx['hist'], statuses))
+    record = picks.load().values()
+    ctx['learned'] = {s: picks.correction(record, s) for s in ('PTS', 'REB', 'AST')}
     team_rows = _build(ctx, statuses, restrictions)
     ctx['lineups'] = _lineups(ctx, team_rows)
     ctx['rows'] = [r for tid in ctx['tids'] for r in team_rows[tid]]
@@ -392,6 +403,7 @@ def _slate_card(event, game, scores, ctx=None):
 def _slate(events, today):
     """Every game on one scrolling page."""
     scores = _scores(today)
+    _save_slate(events, today)
     waiting = []
     for event in events:
         day = datetime.fromisoformat(event['commence_time'].replace('Z', '+00:00')).astimezone(CT).date()
@@ -653,6 +665,7 @@ def _today(ctx, rows):
         _live_card(event, ctx['day'])
     _box(_game_card(event, game))
     groups = _banner(game, rows)
+    _picks_card(ctx, rows)
     _close_card(ctx, rows)
     _pace_card(ctx, rows)
     _lineup_card(ctx, rows)
@@ -1321,11 +1334,202 @@ def _miss_table(rows):
         f'<small>{len(main)} players projected for 15+ minutes. Lower is better.</small>'
 
 
+MARKET_STATS = ('PTS', 'REB', 'AST', 'PRA')
+
+
+def _save_picks(ctx, rows, stats):
+    """Save the line, projection and recommendation for every player with a posted line.
+    Returns how many were saved. One odds credit per stat."""
+    event = ctx['event']
+    if game_started(event) or not event.get('odds_api_event_id'):
+        return 0
+    new = {}
+    for stat in stats:
+        data = fetch_props(st.secrets['ODDS_API_KEY'], event['odds_api_event_id'], MARKETS[stat], None)
+        lines = {name_key(k): v for k, v in parse_props(data, MARKETS[stat]).items()}
+        for r in rows:
+            line = lines.get(name_key(_name(r['player'])))
+            if line is None or r['status'] in OUT or not r['base']['n']:
+                continue
+            history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
+            odds = model.over_chance(history, r['stats'][stat], line)
+            if odds is None:
+                continue
+            learned = r.get('learned', {})
+            parts = STATS[stat]
+            raw = sum(r['stats'][k.upper()] / (1 + learned.get(k.upper(), 0)) for k in parts)
+            pid = r['player']['id']
+            new[f"{ctx['day']}|{event['away_team']}|{pid}|{stat}"] = {
+                'date': ctx['day'].isoformat(), 'game': f"{event.get('away_team_abbreviation')} at {event.get('home_team_abbreviation')}",
+                'away': event['away_team'], 'home': event['home_team'], 'pid': pid, 'name': _name(r['player']), 'stat': stat,
+                'line': float(line), 'projection': round(r['stats'][stat], 2), 'raw': round(raw, 2), 'chance': round(odds[0], 3),
+                'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('blowout', False))}
+    picks.save(picks.merge(picks.load(), new))
+    return len(new)
+
+
+def _pick_rows(records):
+    """Strongest recommendations first."""
+    listed = sorted((r for r in records if r['pick'] != 'No pick'), key=lambda r: -abs(r['chance'] - .5))
+    body = []
+    for r in listed:
+        chance = r['chance'] if r['pick'] == 'Over' else 1 - r['chance']
+        color = GREEN if r['pick'] == 'Over' else RED
+        body.append([_safe(r['name']), f'<b style="color:{color}">{r["pick"]} {r["line"]:g}</b> <small>{r["stat"]}</small>',
+                     f'{r["projection"]:.1f}', f'{100 * chance:.0f}%'])
+    return body
+
+
+def _picks_card(ctx, rows):
+    event = ctx['event']
+    day = ctx['day'].isoformat()
+    saved = [r for r in picks.load().values() if r['date'] == day and r['away'] == event['away_team']]
+    _html('<b>Recommended Props</b>')
+    body = _pick_rows(saved)
+    if body:
+        _box(_table(['Player', 'Pick', 'Proj', 'Chance'], body[:12])
+             + '<small>Saved for the Results page. Chances are estimates, not proven.</small>')
+    elif saved:
+        _box('Lines are saved, but none is far enough from a coin flip to recommend.')
+    if game_started(event):
+        if not saved:
+            st.caption('No picks were saved before this game started.')
+        return
+    for label, stats, key in (('Get and save points picks (1 credit)', ('PTS',), 'edge_save_pts'),
+                              ('Get and save PTS, REB, AST, PRA picks (4 credits)', MARKET_STATS, 'edge_save_all')):
+        if st.button(label, key=key, width='stretch'):
+            try:
+                count = _save_picks(ctx, rows, stats)
+            except Exception:
+                st.error("The Odds API: couldn't load lines. Check your usage.")
+                return
+            if not count:
+                st.info('No player lines are posted for this game yet.')
+                return
+            st.rerun()
+
+
+def _save_slate(events, today):
+    upcoming = [e for e in events if not game_started(e) and e.get('odds_api_event_id')]
+    if not upcoming:
+        return
+    if st.button(f'Save points picks for all games ({len(upcoming)} credits)', key='edge_save_slate', width='stretch'):
+        saved = failed = 0
+        bar = st.progress(0.0, 'Saving picks')
+        for n, event in enumerate(upcoming, 1):
+            try:
+                ctx, _ = _prepare(event, today)
+                saved += _save_picks(ctx, ctx['rows'], ('PTS',))
+            except Exception:
+                failed += 1
+            bar.progress(n / len(upcoming), 'Saving picks')
+        st.success(f'Saved {saved} player lines.' + (f' {failed} game(s) could not be loaded.' if failed else '')
+                   + ' Check the Results page after the games.')
+
+
+def _grade_picks(records, day):
+    """Fill in what each saved player actually did, for games that have finished."""
+    waiting = {k: r for k, r in records.items() if r['date'] == day.isoformat() and r.get('result') is None}
+    if not waiting:
+        return records
+    finals = {(g['away_team'], g['home_team']): g for g in final_games(day.isoformat())}
+    changed = False
+    for away, home in {(r['away'], r['home']) for r in waiting.values()}:
+        final = finals.get((away, home))
+        if not final:
+            continue
+        group = {k: r for k, r in waiting.items() if (r['away'], r['home']) == (away, home)}
+        hist = logs(tuple(sorted({r['pid'] for r in group.values()})), _season(day))
+        played = {pid: next((g for g in games if g['game']['id'] == final['id']), None) for pid, games in hist.items()}
+        if not any(played.values()):
+            continue  # ESPN has not posted the box score yet
+        margin = abs(int(final.get('home_score') or 0) - int(final.get('away_score') or 0))
+        for key, r in group.items():
+            line = played.get(r['pid'])
+            changed = True
+            if not line or minutes(line) <= 0:
+                records[key] = {**r, 'result': 'Did not play', 'why': ''}
+                continue
+            actual = sum(line[k] for k in STATS[r['stat']])
+            found = picks.result(r['pick'], r['line'], actual)
+            why = ''
+            if found == 'Miss':
+                past = [g for g in hist.get(r['pid'], []) if g['game']['date'] < line['game']['date'] and minutes(g) > 0]
+                if r['pick'] == 'Over' and past:
+                    why = ', '.join(kind for kind, _ in model.under_reasons(line, past, r['projected_minutes'], margin))
+                elif r['pick'] == 'Under':
+                    why = 'More minutes' if minutes(line) >= r['projected_minutes'] + 3 else 'Hot night'
+            records[key] = {**r, 'actual': actual, 'minutes': minutes(line), 'result': found, 'why': why}
+    if changed:
+        picks.save(records)
+    return records
+
+
+def _record_table(records):
+    body = []
+    groups = [('All picks', records)] + [(s, [r for r in records if r['pick'] == s]) for s in ('Over', 'Under')]
+    groups += [(s, [r for r in records if r['stat'] == s]) for s in MARKET_STATS]
+    for label, group in groups:
+        hits, misses = picks.tally(group)
+        if hits + misses:
+            body.append([label, f'{hits}-{misses}', f'{100 * hits / (hits + misses):.0f}%'])
+    return body
+
+
+def _record_section(day):
+    records = picks.load()
+    try:
+        records = _grade_picks(records, day)
+    except ProviderError as exc:
+        st.error(f'Saved picks could not be graded yet. {exc}')
+    _html('<b>Recommended Props</b>')
+    listed = sorted((r for r in records.values() if r['date'] == day.isoformat() and r['pick'] != 'No pick'),
+                    key=lambda r: -abs(r['chance'] - .5))
+    if not listed:
+        _box('No picks were saved for this date. Save them from a game page BEFORE tip-off; past lines cannot be loaded afterwards.')
+    else:
+        body = []
+        for r in listed:
+            found = r.get('result') or 'Waiting'
+            color = GREEN if found == 'Hit' else RED if found == 'Miss' else AMBER
+            got = '—' if r.get('actual') is None else f'{r["actual"]:g}'
+            note = f'<br><small>{_safe(r["why"])}</small>' if r.get('why') else ''
+            body.append([f'{_safe(r["name"])}<br><small>{_safe(r["game"])}</small>', f'{r["pick"]} {r["line"]:g} <small>{r["stat"]}</small>',
+                         f'<b style="color:{color}">{got}</b>', f'<b style="color:{color}">{found}</b>{note}'])
+        _box(_table(['Player', 'Pick', 'Got', 'Result'], body))
+    overall = _record_table(list(records.values()))
+    if overall:
+        _box('<b>Your record</b>' + _table(['', 'Hit-Miss', 'Rate'], overall))
+    learning = []
+    for stat in ('PTS', 'REB', 'AST'):
+        count = sum(1 for r in records.values() if r['stat'] == stat and r.get('actual') is not None and (r.get('minutes') or 0) >= 15)
+        change = picks.correction(records.values(), stat)
+        learning.append([stat, f'{count}', f'{100 * change:+.1f}%' if count >= picks.LEARN_AFTER else f'Needs {picks.LEARN_AFTER - count} more'])
+    _box('<b>What the model has learned</b>' + _table(['Stat', 'Results', 'Correction'], learning)
+         + '<small>If projections keep running high or low, this nudges them, never more than 5%.</small>')
+    with st.expander('Back up or restore your record'):
+        st.caption('The server erases this record when the app reboots or updates. Download it first, then restore it after.')
+        st.download_button('Download my record', json.dumps(records), 'coreys_picks_record.json', 'application/json',
+                           key='edge_record_down', width='stretch')
+        upload = st.file_uploader('Restore a saved record', type=['json'], key='edge_record_up')
+        if upload is not None and st.button('Restore it', key='edge_record_restore', width='stretch'):
+            try:
+                restored = picks.clean(json.loads(upload.getvalue().decode()))
+            except ValueError:
+                restored = {}
+            if restored:
+                picks.save(picks.merge(records, restored))
+                st.rerun()
+            st.error('That file is not a saved record.')
+
+
 def results(today):
     """Grade finished games. Uses ESPN only, so it works after a game leaves the odds schedule."""
     st.markdown(CSS, unsafe_allow_html=True)
     _html('<div style="text-align:center"><b style="font-size:1.1rem">Past Results</b><br><small>Projection vs what really happened</small></div>')
     day = st.date_input('GAME DATE', value=today - timedelta(days=1), max_value=today, key='edge_grade_date')
+    _record_section(day)
+    _html('<b>Model check on any finished game</b>')
     try:
         games = final_games(day.isoformat())
     except ProviderError as exc:

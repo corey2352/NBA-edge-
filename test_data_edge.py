@@ -441,3 +441,22 @@ def test_over_chance_rises_every_time_the_line_is_lowered():
     history = [12, 18, 25, 9, 21, 17, 30, 14, 19, 22]
     chances = [model.over_chance(history, 19, line)[0] for line in (24.5, 23.5, 22.5, 21.5, 20.5, 19.5, 18.5, 17.5)]
     assert all(b > a for a, b in zip(chances, chances[1:])), chances
+
+def test_pick_record_grades_learns_slowly_and_survives_bad_files(tmp_path):
+    import picks
+    assert picks.side(.7) == "Over" and picks.side(.3) == "Under" and picks.side(.5) == "No pick"
+    assert picks.side(.7, blowout=True) == "No pick"
+    assert picks.result("Over", 19.5, 22) == "Hit" and picks.result("Under", 19.5, 22) == "Miss"
+    assert picks.result("Over", 20, 20) == "Push"
+    row = {"date": "d", "game": "g", "away": "a", "home": "h", "pid": 1, "name": "n", "stat": "PTS", "line": 19.5,
+           "projection": 20.0, "raw": 20.0, "chance": .6, "pick": "Over", "actual": 16, "minutes": 30, "result": "Miss"}
+    assert picks.correction([row] * 29, "PTS") == 0
+    assert -.05 <= picks.correction([row] * 40, "PTS") < 0
+    assert picks.correction([row] * 1000, "PTS") == -.05
+    assert picks.correction([{**row, "minutes": 5}] * 100, "PTS") == 0
+    path = tmp_path / "picks.json"
+    picks.save({"k": row, "bad": {"line": "x"}}, path)
+    assert picks.load(path) == {"k": row}
+    path.write_text("not json")
+    assert picks.load(path) == {}
+    assert picks.merge({"k": row}, {"k": {**row, "line": 1.0}})["k"]["line"] == 19.5  # graded stays
