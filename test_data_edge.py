@@ -466,13 +466,14 @@ def test_best_picks_need_research_behind_them():
     import picks
     hot = [24, 25, 22, 26, 18, 23, 27, 21, 25, 17, 22, 24]
     good = lambda **k: picks.research(**{"line": 19.5, "projection": 22.0, "chance": .68, "history": hot, "minutes": 32,
-                                         "status": "active", "tiers": [0], "blowout_starter": False, **k})
+                                         "status": "active", "tiers": [1], "blowout_starter": False, **k})
     score, why = good()
     assert .6 < score < .9 and "Last 10: 8/10" in why
     assert good(history=hot[:9]) is None
     assert good(minutes=15) is None
     assert good(status="questionable") is None
-    assert good(tiers=[-1]) is None
+    assert good(tiers=[-1]) is None and good(tiers=[]) is None and good(tiers=[0])
+    assert good(tiers=[1], full_strength=[10] * 6) is None
     assert good(blowout_starter=True) is None
     assert good(chance=.55) is None
     assert good(projection=30.0) is None
@@ -517,17 +518,43 @@ def test_defense_splits_by_exact_position_only_when_nearly_everyone_has_one():
     assert model.position_key(ranks, "SF") == "SF" and model.position_key({}, "SF") == "F"
 
 
-def test_no_under_when_everything_points_up():
+def test_neutral_defense_goes_either_way_only_with_production_behind_it():
     import picks
-    games = [{"fga": 18, "fgm": 10}] * 5 + [{"fga": 14, "fgm": 6}] * 10
-    up = picks.signals([1], 34, 32, games, True, False)
-    assert [v for _, v, _ in up] == [1, 1, 1, 1]
-    assert picks.veto("Under", up) and not picks.veto("Over", up)
-    assert not picks.veto("Under", picks.signals([0], 34, 32, games, True, False))  # neutral defense: no veto
-    assert not picks.veto("Under", picks.signals([1], 28, 32, games, True, False))  # minutes down
-    cold = list(reversed(games))
-    down = picks.signals([-1], 28, 32, cold, True, True)
-    assert picks.veto("Over", down) and not picks.veto("Under", down)
+    up = [{"fga": 18, "fgm": 10}] * 5 + [{"fga": 14, "fgm": 6}] * 10
+    flat = [{"fga": 15, "fgm": 7}] * 15
+    def marks(tier, games, minutes=32):
+        return picks.signals([tier], minutes, 32, games, True, False)
+    assert not picks.veto("Over", marks(1, flat)) and picks.veto("Under", marks(1, flat))
+    assert not picks.veto("Under", marks(-1, flat)) and picks.veto("Over", marks(-1, flat))
+    assert not picks.veto("Over", marks(0, up)) and picks.veto("Under", marks(0, up))
+    assert not picks.veto("Under", marks(0, list(reversed(up))))
+    assert picks.veto("Over", marks(0, flat)) and picks.veto("Under", marks(0, flat))
+    trend = picks.signals([0], 30, 30, flat, False, False, None, (8.0, 6.0))
+    assert not picks.veto("Over", trend) and picks.veto("Under", trend)
+    met = lambda a, n: picks.signals([0], 30, 30, flat, False, False, (a, n))[-1][1]
+    assert met(3, 3) == 1 and met(0, 4) == -1 and met(2, 4) == 0 and met(2, 2) == 0
+
+
+def test_h2h_is_a_small_nudge_and_needs_three_meetings():
+    import model
+    def game(opp, pts):
+        return {"min": "30", "pts": pts, "reb": 5, "ast": 5, "team": {"id": 1},
+                "game": {"home_team_id": 1, "visitor_team_id": opp}}
+    def row():
+        stats = {"PTS": 20.0, "REB": 5.0, "AST": 5.0}
+        return {"player": {"id": 7}, "stats": dict(stats), "scenarios": {"normal": dict(stats)}}
+    logs = {7: [game(3, 20)] * 20 + [game(2, 40)] * 2}
+    assert model.apply_h2h([row()], logs, {}, 2)[0]["stats"]["PTS"] == 20
+    out = model.apply_h2h([row()], logs, {7: [game(2, 40)] * 4}, 2)[0]
+    assert abs(out["stats"]["PTS"] - 20.6) < 1e-9 and out["stats"]["REB"] == 5
+
+
+def test_recent_games_do_not_drive_the_projection():
+    from engine import baseline
+    def game(i, pts):
+        return {"min": "30", "pts": pts, "reb": 5, "ast": 5, "fga": 15, "fgm": 7, "fta": 0, "game": {"date": f"d{i}"}}
+    hot = [game(i, 30) for i in range(5)] + [game(i, 15) for i in range(5, 40)]
+    assert baseline(hot)["rates"]["PTS"] * 30 < 22  # season average is 16.9, last five is 30
 
 
 def test_record_saves_to_github_and_comes_back_after_a_restart(tmp_path, monkeypatch):
@@ -586,3 +613,17 @@ def test_record_saves_to_github_and_comes_back_after_a_restart(tmp_path, monkeyp
     picks.save({"m": {**row, "pid": 3}})
     state, reason = picks.status()
     assert state == "error" and "secret-key" not in reason and "rejected" in reason
+
+
+def test_long_absent_teammate_still_counts_through_the_season_share():
+    import model
+    def game(i, pts):
+        return {"game": {"id": i, "date": f"{100 - i:03d}"}, "min": "30", "pts": pts, "reb": 5, "ast": 5,
+                "fga": 10, "fgm": 5, "fg3a": 0, "fg3m": 0, "fta": 0, "ftm": 0, "tov": 0, "team": {"id": 1}}
+    # newest first: the last 12 games without him (25 points), 12 earlier games with him (15 points)
+    logs = {1: [game(i, 25 if i < 12 else 15) for i in range(24)], 2: [game(i, 20) for i in range(12, 24)]}
+    stats = {"PTS": 21.0, "REB": 5.0, "AST": 5.0}
+    row = {"player": {"id": 1}, "minutes": 30, "stats": dict(stats), "scenarios": {"normal": dict(stats)},
+           "adjustments": {s: {"injury_proxy": 0.0} for s in stats}}
+    model.teammate_out([row], logs, [1, 2], [2])
+    assert row["stats"]["PTS"] > 22  # part of the projection's weight was on games with him

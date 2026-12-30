@@ -8,7 +8,7 @@ from pathlib import Path
 
 import requests
 
-VERSION = "v44"
+VERSION = "v47"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -232,7 +232,7 @@ def correction(records, stat):
     return max(-LEARN_LIMIT, min(LEARN_LIMIT, change))
 
 
-def research(line, projection, chance, history, minutes, status, tiers, blowout_starter):
+def research(line, projection, chance, history, minutes, status, tiers, blowout_starter, full_strength=None):
     """Is this line backed up well enough to recommend? (score, summary) or None.
     history: his values in this stat this season, newest first. tiers: matchup color per part, 1 green, 0 yellow, -1 red."""
     over = projection > line
@@ -241,16 +241,19 @@ def research(line, projection, chance, history, minutes, status, tiers, blowout_
     if len(wins) < 10 or minutes < 20 or status != "active" or sure < OVER_AT:
         return None
     recent, season = sum(wins[:10]) / 10, sum(wins) / len(wins)
-    if recent < .6 or season < .5:
+    if recent < .5 or season < .55:  # the season carries it; recent games only have to agree
         return None
-    if (sum(tiers) < 0 if over else sum(tiers) > 0) or (over and blowout_starter):
+    if over and full_strength is not None and len(full_strength) >= 5:
+        if sum(v > line for v in full_strength) / len(full_strength) < .5:
+            return None  # his overs came mostly while a key teammate was missing
+    if not tiers or (sum(tiers) < 0 if over else sum(tiers) > 0) or (over and blowout_starter):
         return None
     if abs(projection - line) > max(3, .3 * line):
         return None  # too far from the book: it probably knows something this model does not
     color = "green" if sum(tiers) > 0 else "red" if sum(tiers) < 0 else "yellow"
     summary = (f"Last 10: {sum(wins[:10])}/10 · Season {100 * season:.0f}% · Proj {projection:.1f} · "
                f"{minutes:.0f} min · Defense {color}")
-    return round((sure + recent + season) / 3, 3), summary
+    return round((sure + .5 * recent + 1.5 * season) / 3, 3), summary
 
 
 def mark_best(records, date, away):
@@ -266,7 +269,7 @@ def mark_best(records, date, away):
     return records
 
 
-def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter):
+def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met=None, form=None):
     """The checks behind a line, each +1 (helps the over), 0 or -1. games: newest first."""
     defense = (sum(tiers) > 0) - (sum(tiers) < 0)
     out = [("Defense", defense, ("Tough", "Neutral", "Soft")[defense + 1])]
@@ -285,16 +288,34 @@ def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter):
         recent, season = shots(games[:5]), shots(games)
         out.append(("Shots", 1 if recent - season >= 1.5 else -1 if season - recent >= 1.5 else 0,
                     f"{recent:.1f} a game last 5 vs {season:.1f} season"))
+    if form is not None and form[1]:
+        recent, season = form
+        out.append(("Form", 1 if recent >= 1.1 * season else -1 if recent <= .9 * season else 0,
+                    f"{recent:.1f} a game last 5 vs {season:.1f} season"))
+    if met is not None:
+        above, count = met
+        if count < 3:
+            out.append(("H2H", 0, f"only {count} comparable meeting(s), not counted"))
+        else:
+            share = above / count
+            out.append(("H2H", 1 if share >= .67 else -1 if share <= .33 else 0, f"over this line in {above} of {count} meetings"))
     if blowout_starter:
         out.append(("Blowout", -1, "could sit late"))
     return out
 
 
 def veto(pick, marks):
-    """No under when the defense is soft and nothing else points down; no over when the reverse is true."""
-    values = [value for _, value, _ in marks]
-    if pick == "Under" and values[0] > 0 and min(values) >= 0:
-        return "Everything points up, so the under is not recommended."
-    if pick == "Over" and values[0] < 0 and max(values) <= 0:
-        return "Everything points down, so the over is not recommended."
+    """Soft defense suits an over and tough suits an under. Neutral can go either way,
+    but only when his production backs that side."""
+    if pick not in ("Over", "Under"):
+        return ""
+    way = 1 if pick == "Over" else -1
+    defense = marks[0][1] * way
+    if defense > 0:
+        return ""
+    if defense < 0:
+        return f"The defense is {'tough' if way > 0 else 'soft'} for this, so the {pick.lower()} is not recommended."
+    others = [(label, value * way) for label, value, _ in marks[1:]]
+    if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < 1:
+        return f"Neutral defense, and his production does not back the {pick.lower()} enough."
     return ""

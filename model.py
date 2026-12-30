@@ -237,10 +237,13 @@ def teammate_out(rows, logs, team_ids, out):
             found_list = [f for f in (with_without(logs, team_ids, pid, [o]) for o in out) if f]
         if not found_list:
             continue
-        # Recent games already played without them need no second bump.
-        recent = [g["game"]["id"] for g in logs.get(pid, []) if minutes(g) > 0][:10]
+        # Only the games played WITH them need correcting, weighted the way the projection weights games
+        # (season 40%, last 20 30%, last 10 20%, last 5 10%). Someone out for weeks still counts through the season share.
+        mine = [g["game"]["id"] for g in logs.get(pid, []) if minutes(g) > 0]
         theirs = {g["game"]["id"] for o in out for g in logs.get(o, []) if minutes(g) > 0}
-        unseen = sum(g in theirs for g in recent) / len(recent) if recent else 1.0
+        def share(ids):
+            return sum(g in theirs for g in ids) / len(ids)
+        unseen = .4 * share(mine) + .3 * share(mine[:20]) + .2 * share(mine[:10]) + .1 * share(mine[:5]) if mine else 1.0
         for stat in ("PTS", "REB", "AST"):
             key = stat.lower()
             # small samples are pulled toward "no change"
@@ -300,16 +303,18 @@ def return_minutes(logs, pid, absent):
     return round(_usual(logs.get(pid, [])) * share, 1)
 
 
-def teammate_back(rows, logs, team_ids, back):
-    """Teammates' recent numbers were built without him, so move them toward their games with him."""
+def teammate_back(rows, logs, team_ids, back, present=()):
+    """Teammates' recent numbers were built without him, so move them toward their games with him.
+    present: key teammates playing tonight who missed some recent games. They can only lower a number."""
     for r in rows:
         pid = r["player"]["id"]
         r["back_effect"] = None
         if pid in back or not r["minutes"]:
             continue
+        extra = [p for p in present if p != pid and p not in back]
         recent = [g["game"]["id"] for g in logs.get(pid, []) if minutes(g) > 0][:10]
         mins, rate = 0.0, {"PTS": 0.0, "REB": 0.0, "AST": 0.0}
-        for other in back:
+        for other in [*back, *extra]:
             found = with_without(logs, team_ids, pid, [other]) if other in team_ids else None
             if not found or not recent:
                 continue
@@ -317,7 +322,9 @@ def teammate_back(rows, logs, team_ids, back):
             weight = sum(g not in played for g in recent) / len(recent) * found["games"] / (found["games"] + 8)
             mins += min(0.0, weight * (found["with"]["MIN"] - found["without"]["MIN"]))
             for s in rate:
-                rate[s] += weight * (found["with_rate"][s.lower()] - found["without_rate"][s.lower()])
+                change = weight * (found["with_rate"][s.lower()] - found["without_rate"][s.lower()])
+                rate[s] += min(0.0, change) if other in extra else change
+        mins = max(-4.0, mins)  # several teammates must not stack into a huge cut
         if not mins and not any(rate.values()):
             continue
         old_minutes, before = r["minutes"], r["stats"]["PTS"]
@@ -325,6 +332,8 @@ def teammate_back(rows, logs, team_ids, back):
         for s in rate:
             old = r["stats"][s]
             new = max(0.0, old * r["minutes"] / old_minutes + rate[s] * r["minutes"])
+            if not back:
+                new = max(new, old * .85)
             for block in r["scenarios"].values():
                 block[s] *= new / old if old else 0
             r["stats"][s] = new
@@ -623,3 +632,37 @@ def shots_without(games, mate_games):
     mine = [g for g in games if minutes(g) > 0]
     return (shot_line([g for g in mine if g["game"]["id"] in played]),
             shot_line([g for g in mine if g["game"]["id"] not in played]))
+
+
+H2H_MEETINGS, H2H_LIMIT = 3, .03
+
+
+def meetings(games, opponent, usual):
+    """His games against tonight's team where he played close to his usual minutes."""
+    return [g for g in games if opponent in (g["game"].get("home_team_id"), g["game"].get("visitor_team_id"))
+            and g["team"].get("id") != opponent and minutes(g) >= .8 * usual]
+
+
+def apply_h2h(rows, logs, previous, opponent):
+    """A small nudge from past meetings: at most 3%, and nothing with fewer than 3 of them."""
+    for r in rows:
+        pid = r["player"]["id"]
+        current = [g for g in logs.get(pid, []) if minutes(g) > 0]
+        r["h2h"] = []
+        usual = _usual(current)
+        if not current or not usual:
+            continue
+        r["h2h"] = found = meetings(current + list(previous.get(pid, [])), opponent, usual)
+        if len(found) < H2H_MEETINGS:
+            continue
+        for stat in ("PTS", "REB", "AST"):
+            key = stat.lower()
+            normal = sum(g[key] for g in current) / sum(map(minutes, current))
+            here = sum(g[key] for g in found) / sum(map(minutes, found))
+            change = max(-H2H_LIMIT, min(H2H_LIMIT, (here / normal - 1) * len(found) / (len(found) + 5))) if normal else 0.0
+            for block in [r["stats"], *r["scenarios"].values()]:
+                block[stat] *= 1 + change
+        for block in [r["stats"], *r["scenarios"].values()]:
+            for combo, keys in STATS.items():
+                block[combo] = sum(block[k.upper()] for k in keys)
+    return rows

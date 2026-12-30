@@ -32,7 +32,7 @@ def expected_playing_time(played):
     """Recent minutes matter most. Games cut short (under half his usual, often an injury or ejection) are skipped."""
     usual = median(minutes(g) for g in played[:15])
     full = [g for g in played if minutes(g) >= .5 * usual] or played
-    return sum(w * average([minutes(g) for g in rows]) for rows, w in ((full[:5], .45), (full[:10], .30), (full, .25)))
+    return sum(w * average([minutes(g) for g in rows]) for rows, w in ((full[:5], .30), (full[:10], .30), (full, .40)))
 
 
 def _shooting_plays(rows):
@@ -54,8 +54,7 @@ def steady_points_rate(played, weighted, fallback):
 def baseline(logs, blend=None):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
-    Weights are configurable defaults, not historically optimized: season 45%,
-    last 10 25%, last 5 20%, last 3 10%. Recent windows intentionally overlap.
+    Rates: season 40%, last 20 30%, last 10 20%, last 5 10%. Recent windows overlap the season on purpose.
     """
     played = [g for g in logs if minutes(g) > 0]
     if not played:
@@ -65,7 +64,7 @@ def baseline(logs, blend=None):
                 'cold_factor': 0.0, 'hot_factor': 0.0,
                 'splits': {'Last 3': [], 'Last 5': [], 'Last 10': [], 'Last 15': [], 'Season': []}}
 
-    windows = [(played, .45), (played[:10], .25), (played[:5], .20), (played[:3], .10)]
+    windows = [(played, .40), (played[:20], .30), (played[:10], .20), (played[:5], .10)]  # recent games are a trend
     available_weight = sum(w for rows, w in windows if rows)
     def weighted(fn):
         return sum(w * fn(rows) for rows, w in windows if rows) / available_weight

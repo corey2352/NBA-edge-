@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v44"
+VERSION = "v47"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -210,8 +210,16 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         out[tid] = project_team(roster_rows, ctx['hist'], statuses, restrictions, {}, line, game.get('total'), blend=ctx.get('blend'))
         ids = [p['id'] for p in roster_rows]
         team_hist = {p: [g for g in ctx['hist'].get(p, []) if g['team'].get('id') == tid] for p in ids}
-        model.teammate_out(out[tid], team_hist, ids, [p for p in ids if statuses.get(p) == 'out'])
-        model.teammate_back(out[tid], team_hist, ids, [p for p in ids if p in back])
+        # long-term absences matter too when he played big minutes: the season average still includes games with him
+        sitting = [p for p in ids if statuses.get(p) == 'out'
+                   or (statuses.get(p) in ('long-term out', 'not playing') and team_hist[p]
+                       and sum(map(minutes, team_hist[p][:10])) / len(team_hist[p][:10]) >= 24)]
+        model.teammate_out(out[tid], team_hist, ids, sitting)
+        recent = sorted({g['game']['date'] for p in ids for g in team_hist[p]}, reverse=True)[:10]
+        present = [p for p in ids if statuses.get(p, 'active') == 'active' and p not in back and len(team_hist[p]) >= 3
+                   and sum(map(minutes, team_hist[p][:10])) / len(team_hist[p][:10]) >= 24
+                   and len({g['game']['date'] for g in team_hist[p]} & set(recent)) < len(recent)]
+        model.teammate_back(out[tid], team_hist, ids, [p for p in ids if p in back], present)
         for r in out[tid]:
             pid = r['player']['id']
             r['back'] = (back[pid], limits[pid]) if pid in back else None
@@ -226,6 +234,7 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         if zones:
             averages = {z: sum(t[z][0] for t in zones.values()) / len(zones) for z in shots.ZONES}
             model.apply_zones(out[tid], ctx.get('zone_points') or {}, zones.get(ctx['tids'][1 - idx]), averages)
+        model.apply_h2h(out[tid], ctx['hist'], ctx.get('previous') or {}, ctx['tids'][1 - idx])
         model.limit_matchup(out[tid], before)
         model.apply_blowout_risk(out[tid], game.get('spread'))
         for r in out[tid]:
@@ -263,6 +272,10 @@ def _load(event, today, with_defense=True, finished=None):
         if not players:
             raise ProviderError("empty", "ESPN returned no roster players for either team.")
         hist = logs(tuple(p['id'] for p in players), season)
+    try:
+        previous = logs(tuple(p['id'] for p in players), season - 1)
+    except ProviderError:
+        previous = {}  # head-to-head then uses this season only
     exact = depth_positions(tuple(tids))
     for p in players:
         p['exact'] = exact.get(p['id'])
@@ -294,7 +307,7 @@ def _load(event, today, with_defense=True, finished=None):
         game = {**game, **dict.fromkeys(odds_keys), **_pregame_odds().get(event['id'], {})}
     elif game.get('spread') is not None or game.get('total') is not None:
         _pregame_odds()[event['id']] = {k: game.get(k) for k in odds_keys}
-    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'recent_ranks': recent_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
+    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'previous': previous, 'recent_ranks': recent_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
             'day': today, 'season': season}
 
 
@@ -972,11 +985,11 @@ def _chance_box(ctx, r, stat, line, book):
          '<br><small>An estimate from how much his games swing, not a proven win rate.</small>')
     if stat not in STATS:
         return
-    marks = _signals(ctx, r, stat)
+    marks = _signals(ctx, r, stat, line)
     listed = ''.join(f'<div style="padding:4px 0"><span style="color:{(RED, AMBER, GREEN)[v + 1]}">●</span> <b>{label}</b> '
                      f'<small>{_safe(text)}</small></div>' for label, v, text in marks)
-    warning = picks.veto('Under' if projected <= line else 'Over', marks) or (
-        picks.veto('Under' if over < 50 else 'Over', marks))
+    warning = picks.veto('Over' if over >= 50 else 'Under', marks) if _tiers(ctx, r, STATS[stat]) else ''
+
     if warning:
         listed += f'<div style="padding-top:6px;color:{AMBER}"><b>{_safe(warning)}</b></div>'
     _box(f'<b>Checks on this line</b>{listed}<small>Green helps the over, red helps the under, yellow is neutral.</small>')
@@ -1415,9 +1428,10 @@ def _save_picks(ctx, rows, stats):
                 'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('blowout', False))}
             record = new[f"{ctx['day']}|{event['away_team']}|{pid}|{stat}"]
             found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'],
-                                   _tiers(ctx, r, parts), r.get('blowout', False) and r['starter'])
+                                   _tiers(ctx, r, parts), r.get('blowout', False) and r['starter'],
+                                   _full_strength(ctx, r, parts))
             record['score'], record['why_pick'] = found or (None, '')
-            if picks.veto(record['pick'], _signals(ctx, r, stat)):
+            if picks.veto(record['pick'], _signals(ctx, r, stat, line)):
                 record['pick'], record['score'] = 'No pick', None
     records = picks.merge(picks.load(), new)
     picks.save(picks.mark_best(records, ctx['day'].isoformat(), event['away_team']))
@@ -1439,12 +1453,32 @@ def _tiers(ctx, r, parts):
     return [model.matchup(found[stat][1])] if stat in found else []
 
 
-def _signals(ctx, r, stat):
+def _full_strength(ctx, r, parts):
+    """His values in games where the key teammates playing tonight also played."""
+    pid, team_id = r['player']['id'], (r['player'].get('team') or {}).get('id')
+    games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]
+    needed = []
+    for other in ctx['rows']:
+        oid = other['player']['id']
+        if oid != pid and other['status'] == 'active' and other['minutes'] >= 24 and (other['player'].get('team') or {}).get('id') == team_id:
+            needed.append({g['game']['id'] for g in ctx['hist'].get(oid, []) if minutes(g) > 0})
+    return [sum(g[k] for k in parts) for g in games if all(g['game']['id'] in played for played in needed)]
+
+
+def _signals(ctx, r, stat, line=None):
     games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]
     usual = sum(map(minutes, games)) / len(games) if games else 0
     parts = STATS.get(stat, ())
+    met = None
+    if line is not None and parts:
+        values = [sum(g[k] for k in parts) for g in r.get('h2h') or []]
+        met = (sum(v > line for v in values), len(values))
+    form = None
+    if parts and 'pts' not in parts and games:  # rebounds and assists have no shot numbers, so use his own trend
+        values = [sum(g[k] for k in parts) for g in games]
+        form = (sum(values[:5]) / len(values[:5]), sum(values) / len(values))
     return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
-                         r.get('blowout', False) and r['starter'])
+                         r.get('blowout', False) and r['starter'], met, form)
 
 
 def _call(r):
@@ -1495,8 +1529,9 @@ def _picks_card(ctx, rows):
                 st.info('No player lines are posted for this game yet.')
                 return
             st.rerun()
-    st.caption('A best pick needs 58%+ chance, 6 of his last 10 and half his season on that side, 20+ minutes, '
-               'no injury tag, a defense that is not against it, and no blowout risk for a starter over.')
+    st.caption('A best pick needs 58%+ chance, 55% of his season on that side (his last 10 only has to agree), 20+ minutes, '
+               'no injury tag, and no blowout risk for a starter over. Overs need a soft defense and unders a tough one; '
+               'a neutral defense works only when his minutes, shooting or trend back that side.')
 
 
 def _save_slate(events, today):
