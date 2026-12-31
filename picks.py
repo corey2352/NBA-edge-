@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v69"
+VERSION = "v72"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -386,6 +386,32 @@ def missing_scorers(players, hist, statuses, team_id, pid):
     return out
 
 
+def key_teammate_mark(players, hist, statuses, r, parts):
+    """A key teammate is sitting and this player does more without him, or there is too little history to
+    know. Key: 24+ minutes and 18+ points, 5+ assists or 7+ rebounds in his last 10 games (my cut-offs).
+    Long absences count too, since the season numbers still include games with him."""
+    me = r["player"]
+    names = []
+    for p in players:
+        team = (p.get("team") or {}).get("id")
+        if team != (me.get("team") or {}).get("id") or p["id"] == me["id"]:
+            continue
+        if statuses.get(p["id"]) not in ("out", "long-term out", "not playing"):
+            continue
+        games = [g for g in hist.get(p["id"], []) if minutes(g) > 0 and (g.get("team") or {}).get("id", team) == team][:10]
+        def avg(key):
+            return sum(g.get(key) or 0 for g in games) / len(games)
+        if games and sum(map(minutes, games)) / len(games) >= 24 and (avg("pts") >= 18 or avg("ast") >= 5 or avg("reb") >= 7):
+            names.append(f"{p.get('first_name', '')} {p.get('last_name', '')}".strip() or "a key teammate")
+    if not names:
+        return []
+    found = [f for _, f in r.get("out_rates") or []]
+    keys = [k.upper() for k in parts]
+    if found and all(sum(f["without"][k] - f["with"][k] for k in keys) <= 0 for f in found):
+        return []
+    return [("Key teammate out", 1, f"playing without {', '.join(names)}")]
+
+
 def recent_minutes_mark(games, projected):
     """He has been playing more lately than he is projected for. games: newest first."""
     last = [minutes(g) for g in games if minutes(g) > 0][:5]
@@ -404,6 +430,9 @@ def veto(pick, marks):
     if way > 0 and risky:  # an under is helped by lost minutes, an over is not
         return f"{' and '.join(risky).capitalize()} risk could cut his minutes, so the over is not recommended."
     if way < 0:
+        for label, _, text in marks:
+            if label == "Key teammate out":
+                return f"He is {text} and could do more, so the under is not recommended."
         if any(label == "Recent minutes" for label, _, _ in marks):
             return "He has been playing more minutes lately than projected, so the under is not recommended."
         more = {label for label, value, _ in marks if label in ("Blowout", "Minutes") and value > 0}

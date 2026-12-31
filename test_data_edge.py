@@ -656,7 +656,7 @@ def test_blowout_minutes_follow_the_players_own_habit():
     assert a["blowout_trim"] == 1.5 and b["blowout_trim"] == 0 and c["blowout_trim"] == 1.5  # not a major mismatch
     big = model.apply_blowout_risk([row(sits)], -16)[0]
     assert 3 < big["blowout_trim"] <= 4
-    assert a["no_over"] and b["no_over"]  # starter overs are ruled out from 9 points
+    assert a["blowout"] and not a["no_over"] and big["no_over"]  # only a major mismatch rules out starter overs
     assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
 
 
@@ -779,3 +779,33 @@ def test_neutral_defense_over_only_needs_nothing_against_it():
     assert not picks.veto("Over", neutral)
     assert picks.veto("Over", neutral + [("Shots", -1, "")])
     assert picks.veto("Under", neutral)
+
+
+def test_other_leans_count_in_the_days_results():
+    import edge_ui
+    rows = [{"best": True, "result": "Hit"}, {"result": "Miss"}, {"result": "Hit"}, {"result": None}]
+    assert edge_ui._day_score(rows) == [["⭐ Best picks", "1-0", "100%", "0"], ["Other leans", "1-1", "50%", "1"],
+                                        ["All together", "2-1", "67%", "1"]]
+
+
+def test_starter_over_is_warned_between_9_and_13():
+    import edge_ui
+    r = {"starter": True, "blowout": True, "no_over": False}
+    assert edge_ui._warned(r, "Over") and not edge_ui._warned(r, "Under")
+    assert not edge_ui._warned({**r, "no_over": True}, "Over")
+    assert not edge_ui._warned({**r, "starter": False}, "Over")
+
+
+def test_no_under_star_when_a_key_teammate_sits():
+    import picks
+    team = {"id": 1}
+    me = {"id": 1, "team": team}
+    fox = {"id": 2, "team": team, "first_name": "Key", "last_name": "Guard"}
+    hist = {2: [{"min": "30", "pts": 13, "ast": 6, "reb": 4, "team": team}] * 10}
+    row = lambda without: {"player": me, "out_rates": [([2], {"without": {"AST": without}, "with": {"AST": 5}})]}
+    mark = lambda r, status="long-term out": picks.key_teammate_mark([me, fox], hist, {2: status}, r, ("ast",))
+    assert mark(row(7)) and mark({"player": me, "out_rates": []}, "out")
+    assert not mark(row(4)) and not mark(row(7), "active")
+    marks = [("Defense", -1, "")] + mark(row(7))
+    assert "without Key Guard" in picks.veto("Under", marks)
+    assert not picks.veto("Over", [("Defense", 1, "")] + mark(row(7)))

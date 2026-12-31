@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v69"
+VERSION = "v72"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -423,6 +423,8 @@ def _card_picks(event, ctx):
         for b in top:
             taken.add(b['r']['player']['id'])
             note = '' if b['passes'] else ' · ' + (b['blocked'] or 'Lean only, not recommended')
+            if _warned(b['r'], want):
+                note += ' · ⚠️ Blowout risk'
             out += (f'<div style="padding:6px 0;border-bottom:1px solid #1b2a47">{"⭐ " if b["passes"] else ""}'
                     f'<b>{_safe(_name(b["r"]["player"]))}</b> · <b style="color:{color}">{want} {b["line"]:g}</b> '
                     f'<small>{b["stat"]}</small> · <b>{100 * b["chance"]:.0f}%</b><br><small>Proj {b["r"]["stats"][b["stat"]]:.1f} · '
@@ -872,6 +874,11 @@ def _side_rows(ctx, rows, want):
 TOP_PER_GAME = 3
 
 
+def _warned(r, side):
+    """A starter over in a game that could get lopsided, but not so likely that it is ruled out."""
+    return bool(side == 'Over' and r.get('starter') and r.get('blowout') and not r.get('no_over'))
+
+
 def _find_card(b, n, want):
     r, p = b['r'], b['r']['player']
     color = GREEN if want == 'Over' else RED
@@ -881,6 +888,8 @@ def _find_card(b, n, want):
     taken = sum(g.get('fga') or 0 for g in games) / len(games) if games else 0
     verdict = (f'<b style="color:{GREEN}">⭐ Passes every check</b>' if b['passes'] else
                f'<span style="color:{AMBER}">{_safe(b["blocked"] or "Lean only: not enough behind it")}</span>')
+    if _warned(r, want):
+        verdict += f'<br><b style="color:{AMBER}">⚠️ Blowout risk</b>'
     return (f'<div class="row" style="display:block"><div style="display:flex;gap:8px;align-items:center">{_face(p["id"], 40)}'
             f'<div><b>{n}. {_safe(_name(p))}</b><br><small>{cards.logo(_abbr(p), 14)} {_position(r)} · {r["minutes"]:.0f} min · '
             f'{taken:.1f} shots last 5</small></div></div>'
@@ -933,7 +942,7 @@ def _side_finder(events, today, want):
         spread, total = ctx['game'].get('spread'), ctx['game'].get('total')
         if spread is not None:
             st.caption(f'{home} {spread:+g}' + (f' · Total {total:g}' if total is not None else '')
-                       + (' · Blowout risk' if abs(spread) >= model.BIG_SPREAD else ''))
+                       + (' · No starter overs' if abs(spread) >= model.MAJOR_SPREAD else ' · Blowout risk' if abs(spread) >= model.BIG_SPREAD else ''))
         if not lines:
             st.caption('No lines loaded for this game.' if not game_started(e) else 'Started, and no lines were saved.')
         if lines and not found:
@@ -1344,6 +1353,8 @@ def _why_card(ctx, r):
     color = GREEN if want == 'Over' else RED
     verdict = (f'<b style="color:{GREEN}">⭐ Recommended: passes every check</b>' if b['passes'] else
                f'<b style="color:{AMBER}">Not a pick.</b> {_safe(_why_not(ctx, b, want))}')
+    if _warned(b['r'], want):
+        verdict += f'<br><b style="color:{AMBER}">⚠️ Blowout risk: he could sit late.</b>'
     dots = ''.join(f'<div><span style="color:{(RED, AMBER, GREEN)[v + 1]}">●</span> <b>{label}</b> {_safe(text)}</div>'
                    for label, v, text in b['marks'])
     _box(f'<b>Why it says {want.lower()}</b><br><b style="color:{color};font-size:1.15rem">{want} {b["line"]:g} {b["stat"]}</b> · '
@@ -1788,7 +1799,7 @@ def _save_picks(ctx, rows, stats):
                 'date': ctx['day'].isoformat(), 'game': f"{event.get('away_team_abbreviation')} at {event.get('home_team_abbreviation')}",
                 'away': event['away_team'], 'home': event['home_team'], 'pid': pid, 'name': _name(r['player']), 'stat': stat,
                 'line': float(line), 'projection': round(r['stats'][stat], 2), 'raw': round(raw, 2), 'chance': round(odds[0], 3),
-                'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('blowout', False))}
+                'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('no_over', False))}
             record = new[f"{ctx['day']}|{event['away_team']}|{pid}|{stat}"]
             found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'],
                                    _tiers(ctx, r, parts), r.get('no_over', False),
@@ -1798,6 +1809,12 @@ def _save_picks(ctx, rows, stats):
             blocked = picks.veto(record['pick'], marks)
             if blocked:
                 record['pick'], record['score'] = 'No pick', None
+            # what missing teammates added to this projection, so it can be checked against the result
+            record['out_change'] = round(sum((r.get('out_effect') or {}).get(k.upper(), 0.0) for k in parts), 2)
+            record['out_minutes'] = round(r.get('out_minutes') or 0.0, 1)
+            record['warned'] = _warned(r, record['pick'])
+            if record['warned'] and record.get('why_pick'):
+                record['why_pick'] += ' · ⚠️ Blowout risk'
     records = picks.merge(picks.load(), new)
     picks.save(picks.mark_best(records, ctx['day'].isoformat(), event['away_team']))
     return len(new)
@@ -1844,6 +1861,7 @@ def _signals(ctx, r, stat, line=None):
         form = (sum(values[:5]) / len(values[:5]), sum(values) / len(values))
     faced = _defense_of(ctx, r).get('FGA')
     extra = picks.recent_minutes_mark(games, r['minutes'])
+    extra += picks.key_teammate_mark(ctx.get('players') or [], ctx.get('hist') or {}, ctx.get('statuses') or {}, r, parts)
     return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
                          r.get('no_over', False), met, form,
                          (faced[0], faced[1], model.matchup(faced[1])) if faced else None) + picks.risk_marks(games) + picks.bench_mark(r.get('blowout_boost')) + extra
@@ -1898,7 +1916,7 @@ def _picks_card(ctx, rows):
                 return
             st.rerun()
     st.caption('A best pick needs 58%+ chance, 55% of his season and half of his last 10 on that side, 20+ minutes, '
-               'no injury tag, no foul or turnover risk for an over, and no blowout risk for a starter over. The defense must not be against the pick, '
+               'no injury tag, no foul or turnover risk for an over, and no 13+ point spread for a starter over. The defense must not be against the pick, '
                'and his minutes, shooting and trend must not lean the other way.')
 
 
@@ -1965,7 +1983,8 @@ def _grade_picks(records, day):
 
 def _record_table(records):
     body = []
-    groups = [('⭐ Best picks', [r for r in records if r.get('best')]), ('All leans', records)]
+    groups = [('⭐ Best picks', [r for r in records if r.get('best')]), ('All picks (⭐ + other leans)', records)]
+    groups += [('⚠️ Blowout-risk overs', [r for r in records if r.get('warned')])]
     groups += [(s, [r for r in records if r['pick'] == s]) for s in ('Over', 'Under')]
     groups += [(s, [r for r in records if r['stat'] == s]) for s in MARKET_STATS]
     for label, group in groups:
@@ -1973,6 +1992,17 @@ def _record_table(records):
         if hits + misses:
             body.append([label, f'{hits}-{misses}', f'{100 * hits / (hits + misses):.0f}%'])
     return body
+
+
+def _day_score(listed):
+    """One date's hits and misses: stars, other leans, and both together."""
+    rows = []
+    for label, group in (('⭐ Best picks', [r for r in listed if r.get('best')]),
+                         ('Other leans', [r for r in listed if not r.get('best')]), ('All together', listed)):
+        hits, misses = picks.tally(group)
+        rows.append([label, f'{hits}-{misses}', f'{100 * hits / (hits + misses):.0f}%' if hits + misses else '—',
+                     f'{sum(r.get("result") is None for r in group)}'])
+    return rows
 
 
 def _record_section(day):
@@ -1986,6 +2016,8 @@ def _record_section(day):
     _html('<b>Best Picks</b>')
     listed = sorted((r for r in records.values() if r['date'] == day.isoformat() and r['pick'] != 'No pick'),
                     key=lambda r: -abs(r['chance'] - .5))
+    if listed:
+        _box('<b>This date</b>' + _table(['', 'Hit-Miss', 'Rate', 'Waiting'], _day_score(listed)))
 
     def table(group):
         body = []
@@ -2005,11 +2037,12 @@ def _record_section(day):
              if not listed else 'No line passed every check on this date.')
     others = [r for r in listed if not r.get('best')]
     if others:
-        with st.expander(f'Other leans saved for training ({len(others)})'):
-            table(others[:60])
+        hits, misses = picks.tally(others)
+        with st.expander(f'Other leans ({len(others)}) · {hits}-{misses}'):
+            table(others)
     overall = _record_table(list(records.values()))
     if overall:
-        _box('<b>Your record</b>' + _table(['', 'Hit-Miss', 'Rate'], overall))
+        _box('<b>Your record, all dates</b>' + _table(['', 'Hit-Miss', 'Rate'], overall))
     learning = []
     for stat in ('PTS', 'REB', 'AST'):
         count = sum(1 for r in records.values() if r['stat'] == stat and r.get('actual') is not None and (r.get('minutes') or 0) >= 15)

@@ -510,10 +510,10 @@ SMALL_CUT = 1.5      # most minutes a starter loses when the mismatch is not maj
 
 def apply_blowout_risk(rows, spread):
     """Heavily favored games: starters on both sides are likely to sit late, so trim their minutes
-    (up to 4). Their overs are ruled out. The bench picks some of it up."""
+    (up to 4). Only a spread of 13+ rules out their overs; 9 to 12.5 is warned. The bench picks some of it up."""
     for r in rows:
         r["blowout"], r["blowout_trim"], r["blowout_boost"] = False, 0.0, 0.0
-        r["no_over"] = bool(r.get("starter")) and spread is not None and abs(spread) >= BIG_SPREAD
+        r["no_over"] = bool(r.get("starter")) and spread is not None and abs(spread) >= MAJOR_SPREAD
     if spread is None or abs(spread) < BIG_SPREAD:
         return rows
     trim = min(4.0, (abs(spread) - 6) * .35)
