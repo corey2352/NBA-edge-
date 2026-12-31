@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v73"
+VERSION = "v75"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -435,17 +435,16 @@ def veto(pick, marks):
                 return f"He is {text} and could do more, so the under is not recommended."
         if any(label == "Recent minutes" for label, _, _ in marks):
             return "He has been playing more minutes lately than projected, so the under is not recommended."
-        more = {label for label, value, _ in marks if label in ("Blowout", "Minutes") and value > 0}
+        more = {label for label, value, _ in marks if label == "Blowout" and value > 0}
         if "Blowout" in more:
             return "Bench player in a likely blowout can get extra minutes, so the under is not recommended."
-        if "Minutes" in more:
-            return "He is projected for more minutes than usual, so the under is not recommended."
     defense = marks[0][1] * way
     if defense > 0:
         return ""
     if defense < 0:
         return f"The defense is {'tough' if way > 0 else 'soft'} for this, so the {pick.lower()} is not recommended."
-    others = [(label, value * way) for label, value, _ in marks[1:]]
+    # extra minutes are already in an under's projection, so they are not counted against it a second time
+    others = [(label, value * way) for label, value, _ in marks[1:] if not (way < 0 and label == "Minutes" and value > 0)]
     if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < (0 if way > 0 else 1):
         return f"Neutral defense, and his production does not back the {pick.lower()} enough."
     return ""

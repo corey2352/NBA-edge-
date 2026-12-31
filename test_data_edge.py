@@ -680,7 +680,7 @@ def test_no_unders_when_minutes_are_going_up():
     tough = [("Defense", -1, "Tough")]
     assert not picks.veto("Under", tough)
     assert "blowout" in picks.veto("Under", tough + picks.bench_mark(2.0))
-    assert "more minutes" in picks.veto("Under", tough + [("Minutes", 1, "24 projected vs 20 usual")])
+    assert picks.veto("Under", tough + [("Minutes", 1, "24 projected vs 20 usual")]) == ""
     assert picks.bench_mark(0.0) == []
     def row(starter):
         return {"starter": starter, "minutes": 28 if starter else 18, "stats": {"PTS": 10.0}, "scenarios": {}}

@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v73"
+VERSION = "v75"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -525,12 +525,12 @@ def render(events, today, page):
         return
     if page == 'Players' and not st.session_state.get('edge_detail_id'):
         # the choice is kept separately so it is still there after opening a player and going back
-        options = ['By game', 'Best overs', 'Best unders']
+        options = ['By game', 'Best overs', 'Best unders', PASSES]
         want = st.segmented_control('Show', options, default=st.session_state.get('edge_side') if st.session_state.get('edge_side') in options else 'By game',
                                     key='edge_want', label_visibility='collapsed') or 'By game'
         st.session_state.edge_side = want
         if want != 'By game':
-            _side_finder(events, today, 'Over' if want == 'Best overs' else 'Under')
+            _side_finder(events, today, {'Best overs': 'Over', 'Best unders': 'Under'}.get(want))
             return
     picked = st.session_state.get('edge_picked')
     if picked not in names:
@@ -873,6 +873,7 @@ def _side_rows(ctx, rows, want):
 
 
 TOP_PER_GAME = 3
+PASSES = '⭐ Passes every check'
 
 
 def _warned(r, side):
@@ -900,10 +901,15 @@ def _find_card(b, n, want):
 
 
 def _side_finder(events, today, want):
-    """The best overs or unders from every game on the date."""
-    color = GREEN if want == 'Over' else RED
-    _box(f'<b style="color:{color}">Best {want.lower()}s from every game</b><br>'
-         f'<small>Up to {TOP_PER_GAME} players a game. ⭐ means every check passed.</small>')
+    """The best overs or unders from every game on the date. want=None: every ⭐ pick, both sides."""
+    if want:
+        color = GREEN if want == 'Over' else RED
+        _box(f'<b style="color:{color}">Best {want.lower()}s from every game</b><br>'
+             f'<small>Up to {TOP_PER_GAME} players a game. ⭐ means every check passed.</small>')
+    else:
+        _box(f'<b style="color:{AMBER}">⭐ Passes every check</b><br>'
+             f'<small>Every ⭐ pick from every game, <b style="color:{GREEN}">overs</b> and <b style="color:{RED}">unders</b>. '
+             'A ⭐ can still lose.</small>')
     saved = picks.load().values()
     missing = []
     for e in events:
@@ -936,7 +942,10 @@ def _side_finder(events, today, want):
         _html(f'<div style="margin-top:8px"><b>{_safe(away)} at {_safe(home)}</b></div>')
         try:
             ctx, _ = _prepare(e, today)
-            lines, found = _side_rows(ctx, ctx['rows'], want)
+            found = []
+            for side in ([want] if want else ['Over', 'Under']):
+                lines, ranked = _side_rows(ctx, ctx['rows'], side)
+                found += [(side, b) for b in (ranked[:TOP_PER_GAME] if want else ranked) if want or b['passes']]
         except Exception as exc:
             st.caption(f'This game could not be loaded ({type(exc).__name__}).')
             continue
@@ -947,10 +956,10 @@ def _side_finder(events, today, want):
         if not lines:
             st.caption('No lines loaded for this game.' if not game_started(e) else 'Started, and no lines were saved.')
         if lines and not found:
-            st.caption(f'No saved line in this game leans {want.lower()}.')
-        for n, b in enumerate(found[:TOP_PER_GAME], 1):
+            st.caption(f'No saved line in this game leans {want.lower()}.' if want else 'Nothing in this game passes every check.')
+        for n, (side, b) in enumerate(found, 1):
             p = b['r']['player']
-            if _tap_row(f'find_{p["id"]}', _find_card(b, n, want),
+            if _tap_row(f'find_{side}_{p["id"]}', _find_card(b, n, side),
                         (ctx['day'].isoformat(), p['id'], f"{e['away_team']} at {e['home_team']}", _name(p))):
                 st.session_state.edge_picked = f"{e['away_team']} at {e['home_team']}"
                 _open(p['id'])
