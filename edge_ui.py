@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v78"
+VERSION = "v79"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -992,7 +992,31 @@ def kalshi_pick(history, projection, offers, side, target):
     return None
 
 
-def _kalshi_rows(ctx, rows, offers, side, target):
+def kalshi_big(history, projection, offers, side, payout):
+    """A number that pays `payout` times or more while the projection is still on the winning side of it.
+    Returns the one the estimate likes most, or None."""
+    last = history[:10]
+    if len(last) < 8:
+        return None
+    best = None
+    for o in offers:
+        price = o['yes' if side == 'Yes' else 'no']
+        if price is None or not .05 <= price <= 1 / payout + 1e-9:
+            continue
+        line = o['need'] - .5
+        if not (projection >= o['need'] if side == 'Yes' else projection <= o['need'] - 1):
+            continue
+        odds = model.over_chance(history, projection, line)
+        if odds is None:
+            continue
+        chance = odds[0] if side == 'Yes' else 1 - odds[0]
+        hits = sum(v > line if side == 'Yes' else v < line for v in last)
+        if chance > price and (best is None or chance - price > best['chance'] - best['price']):
+            best = {'need': o['need'], 'price': price, 'chance': chance, 'hits': hits, 'games': len(last)}
+    return best
+
+
+def _kalshi_rows(ctx, rows, offers, side, target, payout=None):
     """One Kalshi line per player, the ones with nothing leaning against them first."""
     by_player = {}
     for o in offers:
@@ -1010,7 +1034,8 @@ def _kalshi_rows(ctx, rows, offers, side, target):
                 continue
             listed += 1
             history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
-            found = kalshi_pick(history, r['stats'][stat], mine, side, target)
+            found = (kalshi_big(history, r['stats'][stat], mine, side, payout) if payout
+                     else kalshi_pick(history, r['stats'][stat], mine, side, target))
             if not found:
                 continue
             blocked = picks.veto(want, _signals(ctx, r, stat, found['need'] - .5))
@@ -1019,7 +1044,7 @@ def _kalshi_rows(ctx, rows, offers, side, target):
             if pid not in best or score > best[pid]['score']:
                 best[pid] = {**found, 'score': score, 'r': r, 'stat': stat, 'blocked': blocked,
                              'posted': posted.get((pid, stat)), 'history': history}
-    return listed, sorted(best.values(), key=lambda b: (b['score'][0], b['chance']), reverse=True)
+    return listed, sorted(best.values(), key=lambda b: b['score'] if payout else (b['score'][0], b['chance']), reverse=True)
 
 
 def _kalshi_card(b, n, side):
@@ -1035,18 +1060,27 @@ def _kalshi_card(b, n, side):
             f'<div><b>{n}. {_safe(_name(p))}</b><br><small>{cards.logo(_abbr(p), 14)} {_position(r)} · {r["minutes"]:.0f} min</small></div></div>'
             f'<div style="margin:6px 0"><b style="color:{color};font-size:1.1rem">{side} on {b["need"]}+ {b["stat"]}</b><br>'
             f'Price {100 * b["price"]:.0f}¢ · App estimate {100 * b["chance"]:.0f}%<br>'
+            f'$10 returns about ${10 / b["price"]:.0f} if it wins, before fees<br>'
             f'<small>Last 10: {b["hits"]}/{b["games"]} · Season: {season}/{len(b["history"])} · '
             f'Projects {r["stats"][b["stat"]]:.1f}{posted}</small>{note}</div></div>')
 
 
 def _easy_finder(events, today):
-    """Easier Kalshi numbers where his stats hit often. Uses no odds credits."""
+    """Kalshi numbers: bigger payouts with the projection past them, or safer ones. Uses no odds credits."""
     _box(f'<b style="color:{AMBER}">Kalshi lines</b><br><small>The price is what Kalshi charges per $1 contract, before fees, '
          'and shows what the market thinks the chance is. When the app is higher than the price, that is not proof the app '
          'is right. Any line can lose.</small>')
     side = st.segmented_control('Side', ['Yes', 'No'], default='Yes', key='edge_easy_side') or 'Yes'
-    level = st.segmented_control('Hits at least', ['70%', '80%', '90%'], default='70%', key='edge_easy_level') or '70%'
-    target = int(level[:2]) / 100
+    kind = st.segmented_control('Kind', ['Big payout', 'Safer'], default='Big payout', key='edge_easy_kind') or 'Big payout'
+    target, payout = .7, None
+    if kind == 'Big payout':
+        times = st.segmented_control('Pays at least', ['1.5x', '2x', '3x'], default='2x', key='edge_easy_pays') or '2x'
+        payout = float(times[:-1])
+        st.caption('The projection is past the number but the price is low, so the market disagrees with the app. '
+                   'These lose often, and the market may well be right.')
+    else:
+        level = st.segmented_control('Hits at least', ['70%', '80%', '90%'], default='70%', key='edge_easy_level') or '70%'
+        target = int(level[:2]) / 100
     if st.button('Refresh Kalshi prices', key='edge_kalshi_refresh', width='stretch'):
         kalshi_props.clear()
     days = {datetime.fromisoformat(e['commence_time'].replace('Z', '+00:00')).astimezone(CT).date() for e in events}
@@ -1069,14 +1103,14 @@ def _easy_finder(events, today):
             continue
         try:
             ctx, _ = _prepare(e, today)
-            listed, ranked = _kalshi_rows(ctx, ctx['rows'], offers.get(ctx['day'], []), side, target)
+            listed, ranked = _kalshi_rows(ctx, ctx['rows'], offers.get(ctx['day'], []), side, target, payout)
         except Exception as exc:
             st.caption(f'This game could not be loaded ({type(exc).__name__}).')
             continue
         if not listed:
             st.caption('No Kalshi player lines for this game yet.')
         elif not ranked:
-            st.caption('No player in this game meets that level.')
+            st.caption('Nothing in this game fits that choice.' if payout else 'No player in this game meets that level.')
         for n, b in enumerate(ranked[:TOP_PER_GAME], 1):
             p = b['r']['player']
             if _tap_row(f'easy_{side}_{p["id"]}', _kalshi_card(b, n, side),

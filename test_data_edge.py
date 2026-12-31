@@ -855,3 +855,13 @@ def test_kalshi_pick_needs_estimate_recent_games_and_a_real_price():
     assert edge_ui.kalshi_pick(history, 21.5, offers, "No", .8)["need"] == 25
     assert edge_ui.kalshi_pick(history, 21.5, [{"need": 10, "yes": .97, "no": None}], "Yes", .7) is None
     assert edge_ui.kalshi_pick(history[:5], 21.5, offers, "Yes", .7) is None
+
+
+def test_kalshi_big_payout_needs_low_price_and_projection_past_the_number():
+    import edge_ui
+    history = [20, 22, 19, 24, 21, 18, 23, 20, 25, 22] * 2
+    offers = [{"need": 18, "yes": .8, "no": .2}, {"need": 21, "yes": .4, "no": .6}, {"need": 25, "yes": .2, "no": .4}]
+    assert edge_ui.kalshi_big(history, 22.0, offers, "Yes", 2)["need"] == 21
+    assert edge_ui.kalshi_big(history, 20.0, offers, "Yes", 2) is None
+    assert edge_ui.kalshi_big(history, 22.0, offers, "No", 2)["need"] == 25
+    assert edge_ui.kalshi_big(history, 22.0, offers, "Yes", 3) is None
