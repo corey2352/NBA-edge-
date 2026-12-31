@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v54"
+VERSION = "v56"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -250,7 +250,7 @@ def research(line, projection, chance, history, minutes, status, tiers, blowout_
             return None  # his overs came mostly while a key teammate was missing
     if not tiers or (sum(tiers) <= 0 if over else sum(tiers) >= 0) or (over and blowout_starter):
         return None
-    if abs(projection - line) > max(3, .3 * line):
+    if abs(projection - line) > max(3, .15 * line):
         return None  # too far from the book: it probably knows something this model does not
     color = "green" if sum(tiers) > 0 else "red" if sum(tiers) < 0 else "yellow"
     summary = (f"Last 5: {sum(wins[:5])}/5 · Last 10: {sum(wins[:10])}/10 · Season {100 * season:.0f}% · Proj {projection:.1f} · "
@@ -350,6 +350,26 @@ def missing_rebounders(players, hist, statuses, team_id):
     return out
 
 
+def missing_scorers(players, hist, statuses, team_id, pid):
+    """His teammates ruled out tonight who usually score 18+ in 24+ minutes (my cut-offs)."""
+    out = []
+    for p in players:
+        if (p.get("team") or {}).get("id") != team_id or p["id"] == pid or statuses.get(p["id"]) != "out":
+            continue
+        games = [g for g in hist.get(p["id"], []) if minutes(g) > 0][:10]
+        if games and sum(map(minutes, games)) / len(games) >= 24 and sum(g.get("pts") or 0 for g in games) / len(games) >= 18:
+            out.append(f"{p.get('first_name', '')} {p.get('last_name', '')}".strip() or "a key scorer")
+    return out
+
+
+def recent_minutes_mark(games, projected):
+    """He has been playing more lately than he is projected for. games: newest first."""
+    last = [minutes(g) for g in games if minutes(g) > 0][:5]
+    if len(last) == 5 and sum(last) / 5 >= projected + 2:
+        return [("Recent minutes", 1, f"{sum(last) / 5:.0f} a game last 5, {projected:.0f} projected")]
+    return []
+
+
 def veto(pick, marks):
     """An over needs a soft defense and an under a tough one, and the other checks must not lean the other way."""
     if pick not in ("Over", "Under"):
@@ -359,6 +379,10 @@ def veto(pick, marks):
     if way > 0 and risky:  # an under is helped by lost minutes, an over is not
         return f"{' and '.join(risky).capitalize()} risk could cut his minutes, so the over is not recommended."
     if way < 0:
+        if any(label == "Recent minutes" for label, _, _ in marks):
+            return "He has been playing more minutes lately than projected, so the under is not recommended."
+        if any(label == "Scorer out" for label, _, _ in marks):
+            return "A top teammate is out, so he may get more of the ball and the under is not recommended."
         if any(label == "Rebounder out" for label, _, _ in marks):
             return "The other team is missing a key rebounder, so the rebound under is not recommended."
         more = {label for label, value, _ in marks if label in ("Blowout", "Minutes") and value > 0}

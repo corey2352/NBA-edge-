@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v54"
+VERSION = "v56"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -1661,6 +1661,11 @@ def _signals(ctx, r, stat, line=None):
         opponent = next((t for t in ctx['tids'] if t != (r['player'].get('team') or {}).get('id')), None)
         gone = picks.missing_rebounders(ctx['players'], ctx['hist'], ctx.get('statuses') or {}, opponent)
     extra = [('Rebounder out', 1, f"opponent without {', '.join(gone)}")] if gone else []
+    extra += picks.recent_minutes_mark(games, r['minutes'])
+    scorers = picks.missing_scorers(ctx['players'], ctx['hist'], ctx.get('statuses') or {},
+                                    (r['player'].get('team') or {}).get('id'), r['player']['id'])
+    if scorers:
+        extra.append(('Scorer out', 1, f"playing without {', '.join(scorers)}"))
     return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
                          r.get('blowout', False) and r['starter'], met, form,
                          (faced[0], faced[1], model.matchup(faced[1])) if faced else None) + picks.risk_marks(games) + picks.bench_mark(r.get('blowout_boost')) + extra

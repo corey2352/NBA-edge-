@@ -700,3 +700,27 @@ def test_game_dates_are_us_dates():
     import data_edge
     assert data_edge._us_date("2026-12-30T03:30:00.000+00:00") == "2026-12-29"
     assert data_edge._us_date("2026-12-30") == "2026-12-30" and data_edge._us_date(None) == ""
+
+
+def test_no_star_under_when_a_top_teammate_is_out_or_the_book_is_far_away():
+    import picks
+    players = [{"id": i, "team": {"id": 1}, "first_name": n, "last_name": "X"} for i, n in ((1, "Me"), (2, "Star"), (3, "Sub"))]
+    hist = {2: [{"min": "34", "pts": 27}] * 10, 3: [{"min": "30", "pts": 8}] * 10}
+    assert picks.missing_scorers(players, hist, {2: "out", 3: "out"}, 1, 1) == ["Star X"]
+    assert picks.missing_scorers(players, hist, {2: "long-term out"}, 1, 1) == []
+    marks = [("Defense", -1, "Tough"), ("Scorer out", 1, "x")]
+    assert "teammate" in picks.veto("Under", marks) and not picks.veto("Under", marks[:1])
+    cold = [20, 22, 24, 21, 25, 23, 22, 26, 20, 24, 23, 21]
+    under = lambda projection: picks.research(33.5, projection, .26, cold, 31, "active", [-1, -1, -1], False)
+    assert under(30.0) and under(25.0) is None
+
+
+def test_bench_minutes_are_not_squeezed_hard_and_no_under_when_he_plays_more_lately():
+    import engine, picks
+    usual = [36, 35, 34, 33, 32, 28, 26, 24, 22]  # adds to 270
+    out = engine.rotation_minutes(dict(enumerate(usual)), 0, {})
+    assert all(0 <= usual[i] - out[i] <= engine.MOST_TAKEN + 1e-9 for i in out)
+    games = [{"min": "28"}] * 5 + [{"min": "18"}] * 10
+    marks = [("Defense", -1, "Tough")]
+    assert "lately" in picks.veto("Under", marks + picks.recent_minutes_mark(games, 22))
+    assert picks.recent_minutes_mark(games, 27) == []

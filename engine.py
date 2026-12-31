@@ -219,11 +219,12 @@ OUT = ('out', 'long-term out', 'not playing')
 
 
 ROTATION = 9
+MOST_TAKEN = 1.5  # minutes; squeezing harder than this left bench players projected too low
 
 
 def rotation_minutes(raw, vacated, caps):
     """Keep each player's usual minutes. Only minutes left by injured players are shared out,
-    at most +8 each. If the roster adds up to more than 240, the bench gives up the most."""
+    at most +8 each. If the rotation adds up to more than 240, the bench gives up the most, a little each."""
     result = {k: min(v, caps.get(k, 48)) for k, v in raw.items()}
     spare = min(vacated, max(0.0, 240 - sum(result.values())))
     room = {k: max(0.0, min(8.0, caps.get(k, 48) - v, max(v, 40) - v)) for k, v in result.items()}
@@ -235,12 +236,15 @@ def rotation_minutes(raw, vacated, caps):
     # Only the regular rotation has to fit in 240. A full roster's averages add up to far more because
     # deep reserves don't all play on the same night, so they keep their usual "if he plays" minutes.
     rotation = sorted(result, key=result.get, reverse=True)[:ROTATION]
+    floor = {k: max(0.0, result[k] - MOST_TAKEN) for k in rotation}
     excess = sum(result[k] for k in rotation) - 240
-    while excess > 1e-9:  # bench players give up more than starters; equal players share equally
-        weights = {k: max(1.0, 36 - result[k]) for k in rotation if result[k] > 0}
+    while excess > 1e-9:  # bench players give up more than starters, but nobody more than MOST_TAKEN
+        weights = {k: max(1.0, 36 - result[k]) for k in rotation if result[k] > floor[k] + 1e-9}
+        if not weights:
+            break  # usual minutes often add past 240 because not everyone plays every night
         total = sum(weights.values())
         for k, weight in weights.items():
-            result[k] -= min(result[k], excess * weight / total)
+            result[k] -= min(result[k] - floor[k], excess * weight / total)
         excess = sum(result[k] for k in rotation) - 240
     return result
 
