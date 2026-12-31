@@ -1,6 +1,7 @@
 """Schedule and odds: The Odds API. Rosters and player game logs: ESPN."""
 from __future__ import annotations
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -512,3 +513,72 @@ def team_pace(event_ids: tuple):
     with ThreadPoolExecutor(max_workers=6) as pool:
         values = [v for v in pool.map(one, event_ids) if v]
     return sum(values) / len(values) if len(values) >= 3 else None
+
+
+# ---- Kalshi: public player-prop prices. No key or account is needed, and it uses no odds credits. ----
+KALSHI_HOSTS = ("https://api.elections.kalshi.com/trade-api/v2", "https://external-api.kalshi.com/trade-api/v2")
+KALSHI_SERIES = {"PTS": "KXNBAPTS", "REB": "KXNBAREB", "AST": "KXNBAAST", "PRA": "KXNBAPRA"}
+
+
+def _price(market, side):
+    """Cost to buy that side, 0-1, or None when nobody is offering it."""
+    value = market.get(f"{side}_ask_dollars")
+    if value is None and market.get(f"{side}_ask") is not None:
+        value = market[f"{side}_ask"] / 100
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 < value < 1 else None
+
+
+def parse_kalshi(markets, stat, day_code):
+    """[{name, stat, need, yes, no}] for one date. need: 25 means "25+". day_code: like 26DEC31."""
+    out = []
+    for m in markets:
+        parts = str(m.get("event_ticker") or "").split("-")
+        if len(parts) < 2 or not parts[1].startswith(day_code):
+            continue
+        for label in (m.get("yes_sub_title"), m.get("title")):
+            found = re.match(r"\s*([^:]+?)\s*:\s*(\d+)\s*\+", str(label or ""))
+            if found:
+                out.append({"name": found.group(1), "stat": stat, "need": int(found.group(2)),
+                            "yes": _price(m, "yes"), "no": _price(m, "no")})
+                break
+    return out
+
+
+def _kalshi_markets(series):
+    for number, host in enumerate(KALSHI_HOSTS, 1):
+        try:
+            markets, cursor = [], ""
+            for _ in range(10):
+                params = {"series_ticker": series, "status": "open", "limit": 1000}
+                if cursor:
+                    params["cursor"] = cursor
+                payload = _fetch("Kalshi", f"{host}/markets", params)
+                markets += payload.get("markets") or []
+                cursor = payload.get("cursor") or ""
+                if not cursor:
+                    break
+            return markets
+        except ProviderError:
+            if number == len(KALSHI_HOSTS):
+                raise
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def kalshi_props(day_code: str):
+    """(parsed lines, markets seen, one example title, stats that failed) for a date."""
+    lines, seen, example, failed = [], 0, "", []
+    for stat, series in KALSHI_SERIES.items():
+        try:
+            markets = _kalshi_markets(series)
+        except ProviderError:
+            failed.append(stat)
+            continue
+        seen += len(markets)
+        if markets and not example:
+            example = f"{markets[0].get('event_ticker')} | {markets[0].get('yes_sub_title')}"
+        lines += parse_kalshi(markets, stat, day_code)
+    return lines, seen, example, failed

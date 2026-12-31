@@ -14,10 +14,10 @@ from core import CT
 from props import fetch_props, MARKETS
 from core import STATS, blowout_chance, minutes, game_started, parse_games, parse_props, name_key
 from engine import OUT
-from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
+from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v75"
+VERSION = "v78"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -525,10 +525,13 @@ def render(events, today, page):
         return
     if page == 'Players' and not st.session_state.get('edge_detail_id'):
         # the choice is kept separately so it is still there after opening a player and going back
-        options = ['By game', 'Best overs', 'Best unders', PASSES]
+        options = ['By game', 'Best overs', 'Best unders', PASSES, EASIER]
         want = st.segmented_control('Show', options, default=st.session_state.get('edge_side') if st.session_state.get('edge_side') in options else 'By game',
                                     key='edge_want', label_visibility='collapsed') or 'By game'
         st.session_state.edge_side = want
+        if want == EASIER:
+            _easy_finder(events, today)
+            return
         if want != 'By game':
             _side_finder(events, today, {'Best overs': 'Over', 'Best unders': 'Under'}.get(want))
             return
@@ -874,6 +877,7 @@ def _side_rows(ctx, rows, want):
 
 TOP_PER_GAME = 3
 PASSES = '⭐ Passes every check'
+EASIER = 'Kalshi lines'
 
 
 def _warned(r, side):
@@ -965,6 +969,120 @@ def _side_finder(events, today, want):
                 _open(p['id'])
     st.caption('Green helps the over, red helps the under, yellow is neutral. Lines are the ones last loaded, so compare '
                'with your book before betting. Chances are estimates.')
+
+
+def kalshi_pick(history, projection, offers, side, target):
+    """The toughest Kalshi number on one side that both the estimate and his last 10 games still reach
+    `target`. history: newest first. offers: that player's lines for one stat. None if nothing does."""
+    last = history[:10]
+    if len(last) < 8:
+        return None
+    for o in sorted(offers, key=lambda o: o['need'], reverse=side == 'Yes'):
+        price = o['yes' if side == 'Yes' else 'no']
+        if price is None or price > .92:  # nothing offered, or it would pay next to nothing
+            continue
+        line = o['need'] - .5
+        odds = model.over_chance(history, projection, line)
+        if odds is None:
+            continue
+        chance = odds[0] if side == 'Yes' else 1 - odds[0]
+        hits = sum(v > line if side == 'Yes' else v < line for v in last)
+        if chance >= target and hits / len(last) >= target:
+            return {'need': o['need'], 'price': price, 'chance': chance, 'hits': hits, 'games': len(last)}
+    return None
+
+
+def _kalshi_rows(ctx, rows, offers, side, target):
+    """One Kalshi line per player, the ones with nothing leaning against them first."""
+    by_player = {}
+    for o in offers:
+        by_player.setdefault((name_key(o['name']), o['stat']), []).append(o)
+    want = 'Over' if side == 'Yes' else 'Under'
+    day, away = ctx['day'].isoformat(), ctx['event']['away_team']
+    posted = {(x['pid'], x['stat']): x['line'] for x in picks.load().values() if x['date'] == day and x['away'] == away}
+    best, listed = {}, 0
+    for r in rows:
+        if r['status'] in OUT or not r['base']['n'] or not r['minutes']:
+            continue
+        for stat in STATS:
+            mine = by_player.get((name_key(_name(r['player'])), stat))
+            if not mine:
+                continue
+            listed += 1
+            history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
+            found = kalshi_pick(history, r['stats'][stat], mine, side, target)
+            if not found:
+                continue
+            blocked = picks.veto(want, _signals(ctx, r, stat, found['need'] - .5))
+            score = (not blocked, min(found['chance'], found['hits'] / found['games']) - found['price'])
+            pid = r['player']['id']
+            if pid not in best or score > best[pid]['score']:
+                best[pid] = {**found, 'score': score, 'r': r, 'stat': stat, 'blocked': blocked,
+                             'posted': posted.get((pid, stat)), 'history': history}
+    return listed, sorted(best.values(), key=lambda b: (b['score'][0], b['chance']), reverse=True)
+
+
+def _kalshi_card(b, n, side):
+    r, p = b['r'], b['r']['player']
+    color = GREEN if side == 'Yes' else RED
+    line = b['need'] - .5
+    season = sum(v > line if side == 'Yes' else v < line for v in b['history'])
+    note = f'<br><small style="color:{AMBER}">{_safe(b["blocked"])}</small>' if b['blocked'] else ''
+    if _warned(r, 'Over' if side == 'Yes' else 'Under'):
+        note += f'<br><small style="color:{AMBER}">⚠️ Blowout risk</small>'
+    posted = f', standard line {b["posted"]:g}' if b['posted'] is not None else ''
+    return (f'<div class="row" style="display:block"><div style="display:flex;gap:8px;align-items:center">{_face(p["id"], 40)}'
+            f'<div><b>{n}. {_safe(_name(p))}</b><br><small>{cards.logo(_abbr(p), 14)} {_position(r)} · {r["minutes"]:.0f} min</small></div></div>'
+            f'<div style="margin:6px 0"><b style="color:{color};font-size:1.1rem">{side} on {b["need"]}+ {b["stat"]}</b><br>'
+            f'Price {100 * b["price"]:.0f}¢ · App estimate {100 * b["chance"]:.0f}%<br>'
+            f'<small>Last 10: {b["hits"]}/{b["games"]} · Season: {season}/{len(b["history"])} · '
+            f'Projects {r["stats"][b["stat"]]:.1f}{posted}</small>{note}</div></div>')
+
+
+def _easy_finder(events, today):
+    """Easier Kalshi numbers where his stats hit often. Uses no odds credits."""
+    _box(f'<b style="color:{AMBER}">Kalshi lines</b><br><small>The price is what Kalshi charges per $1 contract, before fees, '
+         'and shows what the market thinks the chance is. When the app is higher than the price, that is not proof the app '
+         'is right. Any line can lose.</small>')
+    side = st.segmented_control('Side', ['Yes', 'No'], default='Yes', key='edge_easy_side') or 'Yes'
+    level = st.segmented_control('Hits at least', ['70%', '80%', '90%'], default='70%', key='edge_easy_level') or '70%'
+    target = int(level[:2]) / 100
+    if st.button('Refresh Kalshi prices', key='edge_kalshi_refresh', width='stretch'):
+        kalshi_props.clear()
+    days = {datetime.fromisoformat(e['commence_time'].replace('Z', '+00:00')).astimezone(CT).date() for e in events}
+    offers, seen, example, failed = {}, 0, '', set()
+    for day in days:
+        offers[day], count, sample, bad = kalshi_props(day.strftime('%y%b%d').upper())
+        seen, example = seen + count, example or sample
+        failed.update(bad)
+    if failed:
+        st.warning(f'Kalshi did not answer for: {", ".join(sorted(failed))}. Tap Refresh in a minute.')
+    if not any(offers.values()):
+        st.info('No Kalshi player lines were found for this date.' if not seen else
+                f'Kalshi answered, but no lines matched this date. Screenshot this to get it fixed: {example}')
+        return
+    st.caption('Prices can be up to 2 minutes old. Check Kalshi before buying.')
+    for e in events:
+        _html(f'<div style="margin-top:8px"><b>{_safe(e.get("away_team_abbreviation"))} at {_safe(e.get("home_team_abbreviation"))}</b></div>')
+        if game_started(e):
+            st.caption('Started. These estimates are pregame only, so live prices are not shown.')
+            continue
+        try:
+            ctx, _ = _prepare(e, today)
+            listed, ranked = _kalshi_rows(ctx, ctx['rows'], offers.get(ctx['day'], []), side, target)
+        except Exception as exc:
+            st.caption(f'This game could not be loaded ({type(exc).__name__}).')
+            continue
+        if not listed:
+            st.caption('No Kalshi player lines for this game yet.')
+        elif not ranked:
+            st.caption('No player in this game meets that level.')
+        for n, b in enumerate(ranked[:TOP_PER_GAME], 1):
+            p = b['r']['player']
+            if _tap_row(f'easy_{side}_{p["id"]}', _kalshi_card(b, n, side),
+                        (ctx['day'].isoformat(), p['id'], f"{e['away_team']} at {e['home_team']}", _name(p))):
+                st.session_state.edge_picked = f"{e['away_team']} at {e['home_team']}"
+                _open(p['id'])
 
 
 def _players(ctx, rows):
@@ -1736,6 +1854,17 @@ def _scenarios(ctx, team_rows):
 GRADED = (('MIN', 'Minutes'), ('PTS', 'Points'), ('REB', 'Rebounds'), ('AST', 'Assists'), ('PRA', 'PRA'))
 
 
+def _pregame(mine, saved):
+    """Swap the rebuilt numbers for the ones saved before the game. saved: that player's records."""
+    for x in saved:
+        if x.get('projected_minutes') is not None:
+            mine['MIN'] = x['projected_minutes']
+        mine[x['stat']] = x['projection']
+    if not any(x['stat'] == 'PRA' for x in saved):
+        mine['PRA'] = mine['PTS'] + mine['REB'] + mine['AST']
+    return mine
+
+
 def _grade(game, day):
     """[(player, projected, actual, season average)] for everyone who played in one finished game."""
     event = {**game, 'id': f"grade_{game['id']}", 'commence_time': f'{day.isoformat()}T12:00:00-06:00', 'bookmakers': []}
@@ -1745,6 +1874,8 @@ def _grade(game, day):
     statuses = ctx['sat']
     ctx.update(statuses=statuses, notes={}, restrictions={}, back=model.returners(ctx['players'], ctx['hist'], statuses))
     out = []
+    # the rebuilt projection has no pregame spread, so what was saved before the game comes first
+    records = [x for x in picks.load().values() if x['date'] == day.isoformat() and x['away'] == game['away_team']]
     for rows in _build(ctx, statuses, {}).values():
         for r in rows:
             pid = r['player']['id']
@@ -1758,6 +1889,7 @@ def _grade(game, day):
                       **{s: sum(g[s.lower()] for g in played) / len(played) for s in ('PTS', 'REB', 'AST')}}
             for group in (real, mine, season):
                 group['PRA'] = group['PTS'] + group['REB'] + group['AST']
+            mine = _pregame(mine, [x for x in records if x['pid'] == pid])
             home = (r['player'].get('team') or {}).get('abbreviation') == game['home_team_abbreviation']
             try:
                 margin = abs(int(game['home_score']) - int(game['away_score']))
@@ -1783,6 +1915,24 @@ def _miss_table(rows):
 
 
 MARKET_STATS = ('PTS', 'REB', 'AST', 'PRA')
+
+
+def _minute_facts(ctx, r):
+    """What was known about his playing time before the game. Saved for a later check; changes no pick."""
+    team = (r['player'].get('team') or {}).get('id')
+    games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]  # newest first
+    statuses = ctx.get('statuses') or {}
+    game = ctx.get('game') or {}
+    return {'recent_minutes': [round(minutes(g), 1) for g in games[:10]],
+            'usual_minutes': round((r.get('base') or {}).get('minutes') or 0.0, 1),
+            'starter': bool(r.get('starter')),
+            'lineup_confirmed': bool((ctx.get('lineups') or {}).get(team, (False,))[0]),
+            'status': r.get('status'),
+            'teammates_out': {str(p['id']): statuses[p['id']] for p in ctx.get('players') or []
+                              if (p.get('team') or {}).get('id') == team and p['id'] != r['player']['id']
+                              and statuses.get(p['id']) not in (None, 'active')},
+            'spread': game.get('spread'), 'total': game.get('total'),
+            'saved_at': datetime.now(CT).isoformat(timespec='minutes')}
 
 
 def _save_picks(ctx, rows, stats):
@@ -1825,6 +1975,7 @@ def _save_picks(ctx, rows, stats):
             record['out_change'] = round(sum((r.get('out_effect') or {}).get(k.upper(), 0.0) for k in parts), 2)
             record['out_minutes'] = round(r.get('out_minutes') or 0.0, 1)
             record['warned'] = _warned(r, record['pick'])
+            record.update(_minute_facts(ctx, r))
             if record['warned'] and record.get('why_pick'):
                 record['why_pick'] += ' · ⚠️ Blowout risk'
     records = picks.merge(picks.load(), new)
@@ -2131,6 +2282,8 @@ def results(today):
         return
     try:
         rows, ctx = _grade(next(g for g in games if g['id'] == picked), day)
+        st.caption('Where a line was saved, the number before the arrow is what the app showed before the game. '
+                   'The rest are rebuilt afterward without the pregame spread.')
     except ProviderError as exc:
         st.error(f'Player data unavailable. {exc}')
         return

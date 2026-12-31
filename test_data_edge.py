@@ -816,3 +816,42 @@ def test_defense_goes_by_recent_games_not_the_season():
     table = lambda a, b: {"SG": {"x": {"AST": (a, 1)}, "y": {"AST": (b, 2)}}}
     out = shots.recent_allowed(table(3.0, 4.0), table(6.0, 4.0))
     assert out["SG"]["x"]["AST"] == (4.5, 2) and out["SG"]["y"]["AST"] == (4.0, 1)
+
+
+def test_graded_numbers_come_from_the_pregame_record():
+    import edge_ui
+    mine = {"MIN": 36, "PTS": 20, "REB": 5, "AST": 6, "PRA": 31}
+    out = edge_ui._pregame(mine, [{"stat": "PTS", "projection": 18.9, "projected_minutes": 32.9}])
+    assert out["MIN"] == 32.9 and out["PTS"] == 18.9 and round(out["PRA"], 1) == 29.9
+
+
+def test_minute_facts_are_saved_with_who_is_out():
+    import edge_ui
+    me = {"id": 1, "team": {"id": 9}}
+    ctx = {"players": [me, {"id": 2, "team": {"id": 9}}, {"id": 3, "team": {"id": 8}}], "statuses": {2: "out", 3: "out"},
+           "lineups": {9: (True, [1])}, "game": {"spread": -4.5, "total": 230}}
+    r = {"player": me, "starter": True, "status": "active",
+         "base": {"minutes": 31.0, "splits": {"Season": [{"min": "30"}, {"min": "0"}, {"min": "34"}]}}}
+    out = edge_ui._minute_facts(ctx, r)
+    assert out["recent_minutes"] == [30, 34] and out["teammates_out"] == {"2": "out"}
+    assert out["lineup_confirmed"] and out["starter"] and out["spread"] == -4.5
+
+
+def test_kalshi_lines_are_read_for_the_right_date():
+    markets = [{"event_ticker": "KXNBAPTS-26DEC31SASCHA", "yes_sub_title": "Stephon Castle: 15+ points",
+                "yes_ask_dollars": "0.7200", "no_ask_dollars": "0.3000"},
+               {"event_ticker": "KXNBAPTS-27JAN01AAABBB", "yes_sub_title": "Other Day: 10+ points", "yes_ask": 50},
+               {"event_ticker": "KXNBAPTS-26DEC31SASCHA", "yes_sub_title": "no number here"}]
+    out = d.parse_kalshi(markets, "PTS", "26DEC31")
+    assert out == [{"name": "Stephon Castle", "stat": "PTS", "need": 15, "yes": .72, "no": .30}]
+
+
+def test_kalshi_pick_needs_estimate_recent_games_and_a_real_price():
+    import edge_ui
+    history = [20, 22, 19, 24, 21, 18, 23, 20, 25, 22] * 2
+    offers = [{"need": n, "yes": .8 if n < 20 else .5, "no": .5} for n in (10, 15, 18, 20, 25, 30)]
+    yes = edge_ui.kalshi_pick(history, 21.5, offers, "Yes", .8)
+    assert yes["need"] == 18 and yes["hits"] == 10
+    assert edge_ui.kalshi_pick(history, 21.5, offers, "No", .8)["need"] == 25
+    assert edge_ui.kalshi_pick(history, 21.5, [{"need": 10, "yes": .97, "no": None}], "Yes", .7) is None
+    assert edge_ui.kalshi_pick(history[:5], 21.5, offers, "Yes", .7) is None
