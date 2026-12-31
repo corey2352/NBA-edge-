@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v56"
+VERSION = "v57"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -1016,6 +1016,15 @@ def _minutes_card(ctx, r):
     if r['starter'] and r['blow_minutes'] < proj and proj:
         deeper = (f'<br><small>If it turns into a rout: about {r["blow_minutes"]:.1f} min and '
                   f'{r["stats"]["PTS"] * r["blow_minutes"] / proj:.1f} PTS.</small>')
+    if (r.get('out_minutes') or 0) >= .5:
+        deeper = f'<br><small>Includes {r["out_minutes"]:+.1f} minutes from how much he played when tonight\'s missing teammates sat.</small>' + deeper
+    by_id = {p['id']: p for p in ctx.get('players') or []}
+    for ids, f in reversed(r.get('out_rates') or []):
+        names = ' and '.join(_safe(_name(by_id[i])) for i in ids if i in by_id) or 'them'
+        low, high = f['with_rate'], f['without_rate']
+        deeper = (f'<br><small><b>Without {names}</b> ({f["games"]} games): {high["pts"]:.2f} PTS, {high["reb"]:.2f} REB, '
+                  f'{high["ast"]:.2f} AST per min in {f["without"]["MIN"]:.0f} min. <b>With</b> ({f["with_games"]} games): '
+                  f'{low["pts"]:.2f}, {low["reb"]:.2f}, {low["ast"]:.2f} in {f["with"]["MIN"]:.0f} min.</small>') + deeper
     skipped = r['base'].get('blowouts_skipped') or 0
     if skipped:
         deeper = f'<br><small>{skipped} past blowout game(s), decided by 20+, are left out of his normal minutes.</small>' + deeper

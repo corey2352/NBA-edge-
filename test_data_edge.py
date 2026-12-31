@@ -724,3 +724,21 @@ def test_bench_minutes_are_not_squeezed_hard_and_no_under_when_he_plays_more_lat
     marks = [("Defense", -1, "Tough")]
     assert "lately" in picks.veto("Under", marks + picks.recent_minutes_mark(games, 22))
     assert picks.recent_minutes_mark(games, 27) == []
+
+
+def test_minutes_and_scoring_rise_when_stars_sit():
+    import model
+    def game(i, mins, pts):
+        return {"game": {"id": i, "date": f"{100 - i:03d}"}, "min": str(mins), "pts": pts, "reb": 5, "ast": 5,
+                "fga": 10, "fgm": 5, "fg3a": 0, "fg3m": 0, "fta": 0, "ftm": 0, "tov": 0, "team": {"id": 1}}
+    # player 1 played more and scored more whenever 2 or 3 sat; 2 and 3 never missed the same game
+    me = [game(i, 39, 33) if i < 10 else game(i, 33, 20) for i in range(30)]
+    logs = {1: me, 2: [game(i, 34, 25) for i in range(30) if i >= 5], 3: [game(i, 32, 22) for i in range(30) if not 5 <= i < 10]}
+    def row():
+        stats = {"PTS": 22.0, "REB": 5.0, "AST": 5.0}
+        return {"player": {"id": 1}, "minutes": 34.0, "base": {"minutes": 34.0}, "stats": dict(stats),
+                "scenarios": {"normal": dict(stats)}, "adjustments": {s: {"injury_proxy": 0.0} for s in stats}}
+    both = model.teammate_out([row()], logs, [1, 2, 3], [2, 3])[0]
+    assert 35.5 < both["minutes"] <= 42 and both["stats"]["PTS"] > 25
+    assert model.teammate_out([row()], logs, [1, 2, 3], [])[0]["minutes"] == 34
+    assert len(both["out_rates"]) == 2 and all(f["without_rate"]["pts"] > f["with_rate"]["pts"] for _, f in both["out_rates"])

@@ -226,15 +226,18 @@ def teammate_out(rows, logs, team_ids, out):
     out = [p for p in out if p in team_ids]
     for r in rows:
         pid = r["player"]["id"]
-        r["splits_out"], r["out_effect"] = None, {}
+        r["splits_out"], r["out_effect"], r["out_minutes"], r["out_rates"] = None, {}, 0.0, []
         if not out or pid in out or not r["minutes"]:
             continue
         found = with_without(logs, team_ids, pid, out)
         if found:
             found_list = [found]
             r["splits_out"] = found
+            r["out_rates"] = [(list(out), found)]
         else:  # never missed together: average the single-player effects, so games are not counted twice
-            found_list = [f for f in (with_without(logs, team_ids, pid, [o]) for o in out) if f]
+            singles = [([o], with_without(logs, team_ids, pid, [o])) for o in out]
+            r["out_rates"] = [(ids, f) for ids, f in singles if f]
+            found_list = [f for _, f in r["out_rates"]]
         if not found_list:
             continue
         # Only the games played WITH them need correcting, weighted the way the projection weights games
@@ -244,11 +247,25 @@ def teammate_out(rows, logs, team_ids, out):
         def share(ids):
             return sum(g in theirs for g in ids) / len(ids)
         unseen = .4 * share(mine) + .3 * share(mine[:20]) + .2 * share(mine[:10]) + .1 * share(mine[:5]) if mine else 1.0
+        def blend(effects):
+            """Small samples are pulled toward "no change". When the absent players never sat together,
+            two absences are worth at least as much as the bigger one."""
+            shrunk = [games / (games + 4) * value for games, value in effects]
+            return max(shrunk) if max(shrunk) > 0 else mean(shrunk)
+
+        # his minutes in the games they missed: take that if it is more than the shared-out estimate (never add both)
+        extra = blend([(f["games"], f["without"]["MIN"] - f["with"]["MIN"]) for f in found_list]) * unseen
+        usual = (r.get("base") or {}).get("minutes") or r["minutes"]
+        target = min(usual + min(8.0, extra), 42.0)
+        if target > r["minutes"]:
+            factor = target / r["minutes"]
+            r["out_minutes"], r["minutes"] = target - r["minutes"], target
+            for block in [r["stats"], *r["scenarios"].values()]:
+                for stat in block:
+                    block[stat] *= factor
         for stat in ("PTS", "REB", "AST"):
             key = stat.lower()
-            # small samples are pulled toward "no change"
-            change = mean(f["games"] / (f["games"] + 8) * (f["without_rate"][key] - f["with_rate"][key])
-                          for f in found_list) * r["minutes"] * unseen
+            change = blend([(f["games"], f["without_rate"][key] - f["with_rate"][key]) for f in found_list]) * r["minutes"] * unseen
             old = r["stats"][stat]
             new = max(0.0, old - r["adjustments"][stat]["injury_proxy"] + change)
             r["out_effect"][stat] = change
