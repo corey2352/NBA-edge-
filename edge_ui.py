@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v67"
+VERSION = "v69"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -409,11 +409,28 @@ def _insight(ctx):
 
 
 def _card_picks(event, ctx):
-    day = ctx.get('day')
-    if not day:
+    """This game's best players on both sides, up to three each, with a star on the ones that pass."""
+    if not ctx.get('day'):
         return ''
-    best = _best_rows(r for r in picks.load().values() if r['date'] == day.isoformat() and r['away'] == event['away_team'])
-    return f'<div style="margin-top:8px"><b style="font-size:.85rem">Best Picks</b>{best}</div>' if best else ''
+    out, taken, lines = '', set(), False
+    for want, color in (('Over', GREEN), ('Under', RED)):
+        saved, found = _side_rows(ctx, ctx['rows'], want)
+        lines = lines or bool(saved)
+        top = [b for b in found if b['r']['player']['id'] not in taken][:TOP_PER_GAME]
+        if not top:
+            continue
+        out += f'<div style="margin-top:8px"><b style="color:{color}">Best {want.lower()}s</b></div>'
+        for b in top:
+            taken.add(b['r']['player']['id'])
+            note = '' if b['passes'] else ' · ' + (b['blocked'] or 'Lean only, not recommended')
+            out += (f'<div style="padding:6px 0;border-bottom:1px solid #1b2a47">{"⭐ " if b["passes"] else ""}'
+                    f'<b>{_safe(_name(b["r"]["player"]))}</b> · <b style="color:{color}">{want} {b["line"]:g}</b> '
+                    f'<small>{b["stat"]}</small> · <b>{100 * b["chance"]:.0f}%</b><br><small>Proj {b["r"]["stats"][b["stat"]]:.1f} · '
+                    f'{b["r"]["minutes"]:.0f} min{_safe(note)}</small></div>')
+    if not out:
+        out = '<br><small>No saved line leans either way.</small>' if lines else (
+            '<br><small>No lines loaded yet. Open ☰ → Players → Best overs to load them.</small>')
+    return f'<div style="margin-top:8px"><b style="font-size:.85rem">Best Players</b>{out}</div>'
 
 
 def _slate_card(event, game, scores, ctx=None):

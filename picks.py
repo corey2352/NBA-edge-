@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v67"
+VERSION = "v69"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -395,8 +395,8 @@ def recent_minutes_mark(games, projected):
 
 
 def veto(pick, marks):
-    """Soft defense suits an over and tough suits an under. Neutral can go either way,
-    but only when his production backs that side."""
+    """Soft defense suits an over and tough suits an under. Neutral is fine for an over when nothing
+    else leans against it; a neutral under still needs his production behind it."""
     if pick not in ("Over", "Under"):
         return ""
     way = 1 if pick == "Over" else -1
@@ -417,6 +417,6 @@ def veto(pick, marks):
     if defense < 0:
         return f"The defense is {'tough' if way > 0 else 'soft'} for this, so the {pick.lower()} is not recommended."
     others = [(label, value * way) for label, value, _ in marks[1:]]
-    if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < 1:
+    if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < (0 if way > 0 else 1):
         return f"Neutral defense, and his production does not back the {pick.lower()} enough."
     return ""

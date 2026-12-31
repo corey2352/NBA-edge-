@@ -771,3 +771,11 @@ def test_blowout_chance_rises_with_the_spread():
     assert blowout_chance(None) is None and values == sorted(values)
     assert .10 < values[0] < .16 and .22 < values[2] < .30 and blowout_chance(-10.5) == values[2]
 
+
+
+def test_neutral_defense_over_only_needs_nothing_against_it():
+    import picks
+    neutral = [("Defense", 0, "Neutral"), ("Minutes", 0, "")]
+    assert not picks.veto("Over", neutral)
+    assert picks.veto("Over", neutral + [("Shots", -1, "")])
+    assert picks.veto("Under", neutral)
