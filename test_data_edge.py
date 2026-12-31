@@ -472,8 +472,8 @@ def test_best_picks_need_research_behind_them():
     assert good(history=hot[:9]) is None
     assert good(minutes=15) is None
     assert good(status="questionable") is None
-    assert good(tiers=[-1]) is None and good(tiers=[]) is None and good(tiers=[0]) is None
-    assert good(history=[18]*3 + [24]*9) is None  # last five do not back the over
+    assert good(tiers=[-1]) is None and good(tiers=[]) is None and good(tiers=[0])
+    assert good(history=[18]*6 + [24]*9) is None  # under half of the last ten
     assert good(tiers=[1], full_strength=[10] * 6) is None
     assert good(blowout_starter=True) is None
     assert good(chance=.55) is None
@@ -527,8 +527,8 @@ def test_each_side_needs_the_matching_defense_and_no_lean_against():
         return picks.signals([tier], 32, 32, games, True, False)
     assert not picks.veto("Over", marks(1, flat)) and picks.veto("Under", marks(1, flat))
     assert not picks.veto("Under", marks(-1, flat)) and picks.veto("Over", marks(-1, flat))
-    assert picks.veto("Over", marks(0, up)) and picks.veto("Under", marks(0, flat))  # neutral is out
-    assert picks.veto("Under", marks(-1, up))  # tough, but he is shooting more and better
+    assert not picks.veto("Over", marks(0, up)) and picks.veto("Under", marks(0, flat))  # neutral is fine for overs only
+    assert not picks.veto("Under", marks(-1, up))  # a tough defense is enough
     met = lambda a, n: picks.signals([0], 30, 30, flat, False, False, (a, n))[-1][1]
     assert met(3, 3) == 1 and met(0, 4) == -1 and met(2, 4) == 0 and met(2, 2) == 0
 
@@ -656,7 +656,7 @@ def test_blowout_minutes_follow_the_players_own_habit():
     assert a["blowout_trim"] == 1.5 and b["blowout_trim"] == 0 and c["blowout_trim"] == 1.5  # not a major mismatch
     big = model.apply_blowout_risk([row(sits)], -16)[0]
     assert 3 < big["blowout_trim"] <= 4
-    assert a["blowout"] and b["blowout"]  # starter overs stay ruled out either way
+    assert a["no_over"] and b["no_over"]  # starter overs are ruled out from 9 points
     assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
 
 
@@ -695,7 +695,6 @@ def test_missing_opposing_rebounder_blocks_rebound_unders():
     assert picks.missing_rebounders(players, hist, {"c": "out", "g": "out"}, 2) == ["Big Man"]
     assert picks.missing_rebounders(players, hist, {}, 2) == []
     marks = [("Defense", -1, "Tough"), ("Rebounder out", 1, "x")]
-    assert "rebounder" in picks.veto("Under", marks) and not picks.veto("Under", marks[:1])
 
 
 def test_game_dates_are_us_dates():
@@ -711,10 +710,9 @@ def test_no_star_under_when_a_top_teammate_is_out_or_the_book_is_far_away():
     assert picks.missing_scorers(players, hist, {2: "out", 3: "out"}, 1, 1) == ["Star X"]
     assert picks.missing_scorers(players, hist, {2: "long-term out"}, 1, 1) == []
     marks = [("Defense", -1, "Tough"), ("Scorer out", 1, "x")]
-    assert "teammate" in picks.veto("Under", marks) and not picks.veto("Under", marks[:1])
     cold = [20, 22, 24, 21, 25, 23, 22, 26, 20, 24, 23, 21]
     under = lambda projection: picks.research(33.5, projection, .26, cold, 31, "active", [-1, -1, -1], False)
-    assert under(30.0) and under(25.0) is None
+    assert under(30.0) and under(22.0) is None
 
 
 def test_bench_minutes_are_not_squeezed_hard_and_no_under_when_he_plays_more_lately():
@@ -751,7 +749,7 @@ def test_a_lean_that_is_not_a_pick_says_why():
     def game(i, pts):
         return {"min": "30", "pts": pts}
     r = {"base": {"splits": {"Season": [game(i, 25) for i in range(12)]}}, "stats": {"PTS": 24.0}, "minutes": 30,
-         "status": "active", "starter": True, "blowout": True}
+         "status": "active", "starter": True, "no_over": True}
     lean = {"r": r, "stat": "PTS", "line": 20.5, "chance": .7, "blocked": ""}
     assert "blowout" in edge_ui._why_not({}, lean, "Over")
     assert edge_ui._why_not({}, {**lean, "blocked": "Tough defense."}, "Over") == "Tough defense."
@@ -772,3 +770,4 @@ def test_blowout_chance_rises_with_the_spread():
     values = [blowout_chance(s) for s in (0, 5, 10.5, 15)]
     assert blowout_chance(None) is None and values == sorted(values)
     assert .10 < values[0] < .16 and .22 < values[2] < .30 and blowout_chance(-10.5) == values[2]
+

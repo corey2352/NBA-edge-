@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v63"
+VERSION = "v67"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -393,7 +393,7 @@ def _prepare(event, today):
 
 def _insight(ctx):
     rows = ctx['rows']
-    if any(r.get('blowout') for r in rows):
+    if any(r.get('no_over') for r in rows):
         return 'Heavily favored game. Starters may sit late, so no starter overs.'
     gains = [r for r in rows if r['status'] not in OUT and (r.get('out_effect') or {}).get('PTS', 0) >= 1]
     if gains:
@@ -645,7 +645,7 @@ def _groups(rows):
         group = [r for r in rows
                  if r['starter'] == starter and r['minutes'] >= 10 and r['status'] not in OUT and _average(r, 'PRA') >= 5]
         changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in group]
-        if starter and over and any(r.get('blowout') for r in rows):
+        if starter and over and any(r.get('no_over') for r in rows):
             changes = [min(c, 0) for c in changes]
         moved = sorted(((c, r) for c, r in zip(changes, group) if (c >= 3 if over else c <= -3)),
                        key=lambda x: -abs(x[0]))
@@ -663,7 +663,7 @@ def _banner(game, rows):
     total, spread = game.get('total'), game.get('spread')
     pace = '—' if total is None else 'High' if total >= 233 else 'Low' if total <= 221 else 'Average'
     risk = next((r['risk'] for r in rows if r['risk'] is not None), None)
-    if any(r.get('blowout') for r in rows):
+    if any(r.get('no_over') for r in rows):
         _box(f'<b style="color:{AMBER}">Heavily favored game: no starter overs.</b> Their minutes are trimmed for sitting late.')
     _box(f'<div style="text-align:center">⭐ <b>Game Favors: {favors}</b><br><small style="color:#cfe9d8">Total: {f"{total:g}" if total is not None else "—"}'
          f' | Scoring: {pace} | Blowout Risk: {f"{round(100 * risk)}%" if risk is not None else "—"}</small></div>',
@@ -707,11 +707,11 @@ def _why_not(ctx, b, want):
               (len(values) >= 10, 'Fewer than 10 games.'),
               (r['minutes'] >= 20, 'Under 20 projected minutes.'),
               (r['status'] == 'active', 'He has an injury tag.'),
-              (not (over and r.get('blowout') and r['starter']), 'Starter in a likely blowout.'),
+              (not (over and r.get('no_over')), 'Starter in a likely blowout.'),
               ((r['stats'][stat] > line) == over, 'The projection is on the other side.'),
-              (abs(r['stats'][stat] - line) <= max(3, .15 * line), 'The projection is too far from the line.')]
+              (abs(r['stats'][stat] - line) <= max(3, .3 * line), 'The projection is too far from the line.')]
     if len(hits) >= 10:
-        checks += [(sum(hits[:5]) >= 3, 'Last 5 games do not back it.'), (sum(hits[:10]) >= 6, 'Last 10 games do not back it.'),
+        checks += [(sum(hits[:10]) >= 5, 'Last 10 games do not back it.'),
                    (sum(hits) / len(hits) >= .55, 'Season hit rate does not back it.')]
     return next((text for ok, text in checks if not ok), 'Defense or teammate checks do not back it.')
 
@@ -752,7 +752,7 @@ def _pace_card(ctx, rows):
         changes = [100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1) for r in rows
                    if r['starter'] and r['status'] not in OUT and (r['player'].get('team') or {}).get('id') == tid and _average(r, 'PRA') >= 5]
         change = sum(changes) / len(changes) if changes else None
-        call = 'bad' if any(r.get('blowout') for r in rows) else model.starter_call(expected, change)
+        call = 'bad' if any(r.get('no_over') for r in rows) else model.starter_call(expected, change)
         text, color = {'good': ('GOOD for overs', GREEN), 'bad': ('NOT good for overs', RED), 'mixed': ('No clear lean', AMBER)}[call]
         _box(f'<div style="display:flex;justify-content:space-between;align-items:center"><b>{cards.logo(code, 22)} {code} starters</b>'
              f'<b style="color:{color}">{text}</b></div><small>Projected PRA {"—" if change is None else f"{change:+.1f}%"} vs their season average, pace included.</small>')
@@ -841,7 +841,7 @@ def _side_rows(ctx, rows, want):
         marks = _signals(ctx, r, stat, line)
         blocked = picks.veto(want, marks)
         found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'], _tiers(ctx, r, parts),
-                               r.get('blowout', False) and r['starter'], _full_strength(ctx, r, parts))
+                               r.get('no_over', False), _full_strength(ctx, r, parts))
         passes = bool(found) and not blocked and (r['stats'][stat] > line) == (want == 'Over')
         way = 1 if want == 'Over' else -1
         net = sum(v for _, v, _ in marks) * way
@@ -876,7 +876,7 @@ def _side_finder(events, today, want):
     """The best overs or unders from every game on the date."""
     color = GREEN if want == 'Over' else RED
     _box(f'<b style="color:{color}">Best {want.lower()}s from every game</b><br>'
-         f'<small>Up to {TOP_PER_GAME} players a game. Only picks that pass every check are listed.</small>')
+         f'<small>Up to {TOP_PER_GAME} players a game. ⭐ means every check passed.</small>')
     saved = picks.load().values()
     missing = []
     for e in events:
@@ -919,14 +919,9 @@ def _side_finder(events, today, want):
                        + (' · Blowout risk' if abs(spread) >= model.BIG_SPREAD else ''))
         if not lines:
             st.caption('No lines loaded for this game.' if not game_started(e) else 'Started, and no lines were saved.')
-        elif not any(b['passes'] for b in found):
-            st.caption(f'No {want.lower()} passes every check here.')
-            if found:
-                with st.expander('Closest ones, and why not'):
-                    for b in found[:3]:
-                        st.markdown(f'**{_name(b["r"]["player"])}** · {want} {b["line"]:g} {b["stat"]} · {100 * b["chance"]:.0f}%  \n'
-                                    f'{_why_not(ctx, b, want)}')
-        for n, b in enumerate([b for b in found if b['passes']][:TOP_PER_GAME], 1):
+        if lines and not found:
+            st.caption(f'No saved line in this game leans {want.lower()}.')
+        for n, b in enumerate(found[:TOP_PER_GAME], 1):
             p = b['r']['player']
             if _tap_row(f'find_{p["id"]}', _find_card(b, n, want),
                         (ctx['day'].isoformat(), p['id'], f"{e['away_team']} at {e['home_team']}", _name(p))):
@@ -991,7 +986,7 @@ def _inputs(r):
             ['Shot zones (points)', change(r.get('zone_factor', 1))],
             ['Pace', change(r.get('pace_factor', 1))],
             ['Foul risk', change(r['foul']['factor'] if r.get('foul') else 1)],
-            *([['Blowout risk', f"-{r['blowout_trim']:.1f} min (no overs)"]] if r.get('blowout') else []),
+            *([['Blowout risk', f"-{r['blowout_trim']:.1f} min{' (no overs)' if r.get('no_over') else ''}"]] if r.get('blowout') else []),
             *([['Coming back', f"Missed {r['back'][0]}. About {r['back'][1]:.0f} min max (estimate)"]] if r.get('back') else []),
             *([['Teammate back: MIN / PTS', f"{r['back_effect']['MIN']:+.1f} / {r['back_effect']['PTS']:+.1f}"]] if r.get('back_effect') else [])]
 
@@ -1328,7 +1323,7 @@ def _why_card(ctx, r):
         _box('<b>Why over or under</b><br><small>No saved sportsbook line leans either way for him yet. '
              'Load lines on the Players page under Best overs or Best unders.</small>')
         return
-    _, _, want, b = max(leans, key=lambda x: x[:2])
+    *_, want, b = max(leans, key=lambda x: x[:2])
     color = GREEN if want == 'Over' else RED
     verdict = (f'<b style="color:{GREEN}">⭐ Recommended: passes every check</b>' if b['passes'] else
                f'<b style="color:{AMBER}">Not a pick.</b> {_safe(_why_not(ctx, b, want))}')
@@ -1779,10 +1774,12 @@ def _save_picks(ctx, rows, stats):
                 'projected_minutes': round(r['minutes'], 1), 'pick': picks.side(odds[0], r.get('blowout', False))}
             record = new[f"{ctx['day']}|{event['away_team']}|{pid}|{stat}"]
             found = picks.research(line, r['stats'][stat], odds[0], history, r['minutes'], r['status'],
-                                   _tiers(ctx, r, parts), r.get('blowout', False) and r['starter'],
+                                   _tiers(ctx, r, parts), r.get('no_over', False),
                                    _full_strength(ctx, r, parts))
             record['score'], record['why_pick'] = found or (None, '')
-            if picks.veto(record['pick'], _signals(ctx, r, stat, line)):
+            marks = _signals(ctx, r, stat, line)
+            blocked = picks.veto(record['pick'], marks)
+            if blocked:
                 record['pick'], record['score'] = 'No pick', None
     records = picks.merge(picks.load(), new)
     picks.save(picks.mark_best(records, ctx['day'].isoformat(), event['away_team']))
@@ -1829,18 +1826,9 @@ def _signals(ctx, r, stat, line=None):
         values = [sum(g[k] for k in parts) for g in games]
         form = (sum(values[:5]) / len(values[:5]), sum(values) / len(values))
     faced = _defense_of(ctx, r).get('FGA')
-    gone = []
-    if 'reb' in parts:
-        opponent = next((t for t in ctx['tids'] if t != (r['player'].get('team') or {}).get('id')), None)
-        gone = picks.missing_rebounders(ctx['players'], ctx['hist'], ctx.get('statuses') or {}, opponent)
-    extra = [('Rebounder out', 1, f"opponent without {', '.join(gone)}")] if gone else []
-    extra += picks.recent_minutes_mark(games, r['minutes'])
-    scorers = picks.missing_scorers(ctx['players'], ctx['hist'], ctx.get('statuses') or {},
-                                    (r['player'].get('team') or {}).get('id'), r['player']['id'])
-    if scorers:
-        extra.append(('Scorer out', 1, f"playing without {', '.join(scorers)}"))
+    extra = picks.recent_minutes_mark(games, r['minutes'])
     return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
-                         r.get('blowout', False) and r['starter'], met, form,
+                         r.get('no_over', False), met, form,
                          (faced[0], faced[1], model.matchup(faced[1])) if faced else None) + picks.risk_marks(games) + picks.bench_mark(r.get('blowout_boost')) + extra
 
 
@@ -1892,8 +1880,8 @@ def _picks_card(ctx, rows):
                 st.info('No player lines are posted for this game yet.')
                 return
             st.rerun()
-    st.caption('A best pick needs 58%+ chance, 55% of his season on that side plus 3 of his last 5 and 6 of his last 10, 20+ minutes, '
-               'no injury tag, no foul or turnover risk for an over, and no blowout risk for a starter over. Overs need a soft defense and unders a tough one, '
+    st.caption('A best pick needs 58%+ chance, 55% of his season and half of his last 10 on that side, 20+ minutes, '
+               'no injury tag, no foul or turnover risk for an over, and no blowout risk for a starter over. The defense must not be against the pick, '
                'and his minutes, shooting and trend must not lean the other way.')
 
 

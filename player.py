@@ -9,7 +9,7 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v63"
+VERSION = "v67"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN", "FGA", "FGM", "3PA", "FTA", "STL", "BLK", "TO"]
 PART_STATS = ("PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "FGA", "FGM", "3PA", "FTA")
@@ -312,7 +312,7 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
     if projected is None:
         return
     rank = round(sum(used) / len(used)) if used else None
-    color, text = verdict(projected, line, rank, zone_rank, r.get("blowout", False))
+    color, text = verdict(projected, line, rank, zone_rank, r.get("no_over", False))
     st.markdown(f"### :{color}[{text}]")
     st.caption(f"Projected {projected:.1f} vs line {line:g}. Position defense rank {rank or '—'}, primary zone rank {zone_rank or '—'}. "
                "A rating, not a guarantee.")
