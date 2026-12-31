@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v59"
+VERSION = "v63"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -47,6 +47,30 @@ def _write(records, path):
     temp.write_text(json.dumps(records))
     os.replace(temp, path)
     _cache.pop(path, None)
+
+
+def _fav_file():
+    return Path(PATH).with_name("favorites.json")
+
+
+def favorites(day):
+    """Players starred for one date: [{pid, game, name}]."""
+    try:
+        return json.loads(_fav_file().read_text()).get(day, [])
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def toggle_favorite(day, pid, game, name):
+    """Adds the player, or removes him if already there. Kept on the app's server only."""
+    try:
+        data = json.loads(_fav_file().read_text())
+    except (OSError, ValueError):
+        data = {}
+    rows = data.get(day, [])
+    kept = [r for r in rows if r["pid"] != pid]
+    data[day] = kept if len(kept) != len(rows) else rows + [{"pid": pid, "game": game, "name": name}]
+    _fav_file().write_text(json.dumps({d: data[d] for d in sorted(data)[-14:]}))
 
 
 def load(path=None):

@@ -653,7 +653,9 @@ def test_blowout_minutes_follow_the_players_own_habit():
     def row(base):
         return {"starter": True, "minutes": 34, "base": base, "stats": {"PTS": 20.0}, "scenarios": {}}
     a, b, c = model.apply_blowout_risk([row(sits), row(stays), row(unknown)], -10.5)
-    assert 2.5 < a["blowout_trim"] < 3 and b["blowout_trim"] == 0 and round(c["blowout_trim"], 2) == 1.57
+    assert a["blowout_trim"] == 1.5 and b["blowout_trim"] == 0 and c["blowout_trim"] == 1.5  # not a major mismatch
+    big = model.apply_blowout_risk([row(sits)], -16)[0]
+    assert 3 < big["blowout_trim"] <= 4
     assert a["blowout"] and b["blowout"]  # starter overs stay ruled out either way
     assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
 
@@ -683,7 +685,7 @@ def test_no_unders_when_minutes_are_going_up():
     def row(starter):
         return {"starter": starter, "minutes": 28 if starter else 18, "stats": {"PTS": 10.0}, "scenarios": {}}
     rows = model.apply_blowout_risk([row(True), row(False)], -10.5)
-    assert round(rows[0]["blowout_trim"], 2) == 1.57 and rows[0]["blowout_boost"] == 0 and rows[1]["blowout_boost"] > 0
+    assert rows[0]["blowout_trim"] == 1.5 and rows[0]["blowout_boost"] == 0 and rows[1]["blowout_boost"] > 0
 
 
 def test_missing_opposing_rebounder_blocks_rebound_unders():
@@ -742,3 +744,31 @@ def test_minutes_and_scoring_rise_when_stars_sit():
     assert 35.5 < both["minutes"] <= 42 and both["stats"]["PTS"] > 25
     assert model.teammate_out([row()], logs, [1, 2, 3], [])[0]["minutes"] == 34
     assert len(both["out_rates"]) == 2 and all(f["without_rate"]["pts"] > f["with_rate"]["pts"] for _, f in both["out_rates"])
+
+
+def test_a_lean_that_is_not_a_pick_says_why():
+    import edge_ui
+    def game(i, pts):
+        return {"min": "30", "pts": pts}
+    r = {"base": {"splits": {"Season": [game(i, 25) for i in range(12)]}}, "stats": {"PTS": 24.0}, "minutes": 30,
+         "status": "active", "starter": True, "blowout": True}
+    lean = {"r": r, "stat": "PTS", "line": 20.5, "chance": .7, "blocked": ""}
+    assert "blowout" in edge_ui._why_not({}, lean, "Over")
+    assert edge_ui._why_not({}, {**lean, "blocked": "Tough defense."}, "Over") == "Tough defense."
+    assert "58%" in edge_ui._why_not({}, {**lean, "chance": .52}, "Over")
+
+
+def test_favorites_add_and_remove(tmp_path, monkeypatch):
+    import picks
+    monkeypatch.setattr(picks, "PATH", tmp_path / "picks.json")
+    picks.toggle_favorite("2026-12-31", 7, "A at B", "Some Player")
+    assert [f["pid"] for f in picks.favorites("2026-12-31")] == [7] and picks.favorites("2027-01-01") == []
+    picks.toggle_favorite("2026-12-31", 7, "A at B", "Some Player")
+    assert picks.favorites("2026-12-31") == []
+
+
+def test_blowout_chance_rises_with_the_spread():
+    from core import blowout_chance
+    values = [blowout_chance(s) for s in (0, 5, 10.5, 15)]
+    assert blowout_chance(None) is None and values == sorted(values)
+    assert .10 < values[0] < .16 and .22 < values[2] < .30 and blowout_chance(-10.5) == values[2]

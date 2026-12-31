@@ -1,5 +1,5 @@
 """NBA Edge projection engine. Rate-based estimates with explicit heuristic scenario labels."""
-from core import STATS, minutes
+from core import STATS, minutes, blowout_chance
 from statistics import median, stdev
 import math
 
@@ -279,7 +279,7 @@ def project_team(players, logs, statuses=None, restrictions=None, defense=None, 
     denom = sum(bases[k]['minutes'] for k in normal) or 1
     blow_raw = {k: max(0.0, m - (5.0 if k in starters else -2.0)) for k, m in normal.items()}
     blow = allocate(blow_raw, sum(normal.values()), caps)
-    risk = min(.45, max(.08, .08 + max(0, abs(spread or 0)-3)*.025)) if spread is not None else None
+    risk = blowout_chance(spread)
     result = []
     for p in players:
         k, b = p['id'], bases[p['id']]

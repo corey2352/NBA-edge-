@@ -12,13 +12,13 @@ import shots
 import model
 from core import CT
 from props import fetch_props, MARKETS
-from core import STATS, minutes, game_started, parse_games, parse_props, name_key
+from core import STATS, blowout_chance, minutes, game_started, parse_games, parse_props, name_key
 from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v59"
-NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
+VERSION = "v63"
+NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
 
@@ -54,6 +54,11 @@ CSS = r"""
 .stApp [class*="st-key-row_"] button{min-width:40px;min-height:54px;padding:0;border-radius:12px;font-size:1.5rem;background:#5531d6!important;border-color:#7c5cff!important}
 
 /* header and menu */
+.stApp [class*="st-key-row_"] [class*="st-key-star_"] button{background:transparent!important;border:1px solid #2b3d66!important;min-height:30px;height:30px}
+.stApp [class*="st-key-row_"] [class*="st-key-star_"] button p{color:#ffd24a!important;font-size:1.3rem;line-height:1}
+.stApp [class*="st-key-row_"] [class*="st-key-stack_"] [class*="st-key-tap_"] button{min-height:34px;height:34px}
+[class*="st-key-row_"] [class*="st-key-stack_"]{gap:3px!important}
+[class*="st-key-row_"] [class*="st-key-stack_"]{flex:0 0 auto!important;width:auto!important}
 .st-key-topbar{position:relative;padding-bottom:10px;border-bottom:1px solid #1b2a47}
 .brand{display:flex;gap:11px;align-items:center;line-height:1.2}
 .brand b{font-size:1.2rem;letter-spacing:.04em}.brand b span{color:#9b7bff}.brand small{color:#8fa3c4}
@@ -144,11 +149,23 @@ def _dot(status):
     return f'<span class="dot" style="background:{color}">{letter}</span>'
 
 
-def _tap_row(key, html):
+def _star(key, day, pid, game, name):
+    on = any(f['pid'] == pid for f in picks.favorites(day))
+    if st.button('★' if on else '☆', key=f'star_{key}', width='content'):
+        picks.toggle_favorite(day, pid, game, name)
+        st.rerun()
+
+
+def _tap_row(key, html, fav=None):
     """A card with a visible open button beside it (works in iPhone Safari)."""
     with st.container(horizontal=True, vertical_alignment='center', gap='small', key=f'row_{key}'):
         st.markdown(html, unsafe_allow_html=True, width='stretch')
-        return st.button('›', key=f'tap_{key}', width='content')
+        if fav is None:
+            return st.button('›', key=f'tap_{key}', width='content')
+        with st.container(width='content', gap='small', key=f'stack_{key}'):
+            tapped = st.button('›', key=f'tap_{key}', width='content')
+            _star(key, *fav)
+        return tapped
 
 
 def _open(pid):
@@ -374,16 +391,6 @@ def _prepare(event, today):
     return ctx, team_rows
 
 
-def _movers(rows, starter, over):
-    """(count, total, names) of rotation players projected 3%+ above or below their own average."""
-    group = [(100 * (r['stats']['PRA'] / _average(r, 'PRA') - 1), r) for r in rows
-             if r['starter'] == starter and r['minutes'] >= 10 and r['status'] not in OUT and _average(r, 'PRA') >= 5]
-    if starter and over and any(r.get('blowout') for r in rows):
-        return 0, len(group), []
-    picked = sorted((x for x in group if (x[0] >= 3 if over else x[0] <= -3)), key=lambda x: -abs(x[0]))
-    return len(picked), len(group), [r['player'].get('last_name') or _short(r['player']) for _, r in picked[:3]]
-
-
 def _insight(ctx):
     rows = ctx['rows']
     if any(r.get('blowout') for r in rows):
@@ -428,22 +435,21 @@ def _slate_card(event, game, scores, ctx=None):
     else:
         text, color = (('Competitive Game', '#16b84e') if abs(spread) <= 5 else ('Could Pull Away', '#b7791f') if abs(spread) < model.BIG_SPREAD
                        else ('Blowout Risk', '#d33a4a'))
-        pill = f'<span class="pill" style="background:{color}">{text}</span>'
+        pill = (f'<span class="pill" style="background:{color}">{text}</span><br>'
+                f'<small>{100 * blowout_chance(spread):.0f}% chance of a 20+ point finish</small>')
     html = ('<div style="display:grid;grid-template-columns:1fr 1.5fr 1fr;align-items:center">' + side(away, 'away')
             + f'<div style="text-align:center"><small>{middle}</small><br><b>{_safe(line)} | O/U {f"{total:g}" if total is not None else "—"}</b><br>{pill}</div>'
             + side(home, 'home') + '</div>')
     if ctx is None:
         return html + '<div style="text-align:center;padding-top:6px"><small>Loading game analysis…</small></div>'
-    cells = ''
-    for title, starter, over in (('Starters Overs', True, True), ('Bench Overs', False, True),
-                                 ('Starters Unders', True, False), ('Bench Unders', False, False)):
-        count, group, names = _movers(ctx['rows'], starter, over)
-        cells += (f'<div class="tile" style="background:{"#0d2b22" if over else "#2b1220"}"><b style="font-size:.78rem;color:{GREEN if over else RED}">{title}</b>'
-                  f'<br><b>{count} of {group}</b><br><small>{_safe(", ".join(names)) or "—"}</small></div>')
-    return (html + '<div style="border-top:1px solid #223457;margin:8px 0 6px"></div><b style="font-size:.85rem">Game Analysis</b>'
-            f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px">{cells}</div>'
-            f'<div class="tile" style="margin-top:6px;text-align:left"><small>💡 <b style="color:{AMBER}">Key Insight:</b> {_safe(_insight(ctx))}</small></div>'
-            + _card_picks(event, ctx))
+    return html
+
+
+def _slate_analysis(event, ctx):
+    """Under each game card: four boxes that open their players, then the insight and saved best picks."""
+    _html('<b style="font-size:.85rem">Game Analysis</b>')
+    _insights(_groups(ctx['rows']), ctx)
+    _box(f'<small>💡 <b style="color:{AMBER}">Key Insight:</b> {_safe(_insight(ctx))}</small>' + _card_picks(event, ctx))
 
 
 def _slate(events, today):
@@ -471,11 +477,14 @@ def _slate(events, today):
     for slot, event, game in waiting:  # filled in one at a time, so the list is usable right away
         try:
             ctx, _ = _prepare(event, today)
-            html = _slate_card(event, ctx['game'], scores, ctx)
         except Exception as exc:
-            html = _slate_card(event, game, scores, {'rows': [], 'pace': {}, 'tids': []}) + f'<small>Analysis unavailable ({type(exc).__name__}).</small>'
+            with slot.container():
+                _box(_slate_card(event, game, scores, {}) + f'<small>Analysis unavailable ({type(exc).__name__}).</small>',
+                     'border-color:#2f5d9e')
+            continue
         with slot.container():
-            _box(html, 'border-color:#2f5d9e')
+            _box(_slate_card(event, ctx['game'], scores, ctx), 'border-color:#2f5d9e')
+            _slate_analysis(event, ctx)
 
 
 def render(events, today, page):
@@ -487,13 +496,17 @@ def render(events, today, page):
         return
     labels = {f"{e['away_team']} at {e['home_team']}": e for e in events}
     names = list(labels)
+    if page == 'Favorites':
+        _html('<b style="font-size:1.1rem">★ Favorites for the day</b>')
+        _favorites_list(events, today)
+        return
     if page == 'Today' and not (st.session_state.get('edge_open_game') and st.session_state.get('edge_picked') in names):
         _slate(events, today)
         return
     if page == 'Players' and not st.session_state.get('edge_detail_id'):
         # the choice is kept separately so it is still there after opening a player and going back
         options = ['By game', 'Best overs', 'Best unders']
-        want = st.segmented_control('Show', options, default=st.session_state.get('edge_side', 'By game'),
+        want = st.segmented_control('Show', options, default=st.session_state.get('edge_side') if st.session_state.get('edge_side') in options else 'By game',
                                     key='edge_want', label_visibility='collapsed') or 'By game'
         st.session_state.edge_side = want
         if want != 'By game':
@@ -638,7 +651,7 @@ def _groups(rows):
                        key=lambda x: -abs(x[0]))
         picked = [c for c, _ in moved]
         out.append((title, sum(picked) / len(picked) if picked else None, len(picked), len(changes), over,
-                    [(_name(r['player']), c, r['stats']['PRA'], _average(r, 'PRA'), r['minutes']) for c, r in moved]))
+                    [(_name(r['player']), c, r['stats']['PRA'], _average(r, 'PRA'), r['minutes'], r['player']['id']) for c, r in moved]))
     return out
 
 
@@ -663,8 +676,49 @@ def _banner(game, rows):
     return groups
 
 
-def _insights(groups):
+def _pick_notes(ctx):
+    """What the saved lines say about one player on one side, so a count is never mistaken for a pick."""
+    cache = {}
+
+    def note(name, over):
+        want = 'Over' if over else 'Under'
+        if want not in cache:
+            lines, found = _side_rows(ctx, ctx['rows'], want) if ctx.get('day') else ([], [])
+            cache[want] = (bool(lines), {_name(b['r']['player']): b for b in found})
+        loaded, found = cache[want]
+        if not loaded:
+            return 'No sportsbook lines loaded.'
+        b = found.get(name)
+        if not b:
+            return f'None of his lines leans {want.lower()}.'
+        pick = f'{want} {b["line"]:g} {b["stat"]} · {100 * b["chance"]:.0f}%'
+        return f'⭐ **Recommended:** {pick}' if b['passes'] else f'Not a pick: {pick}. {_why_not(ctx, b, want)}'
+    return note
+
+
+def _why_not(ctx, b, want):
+    """The first thing that keeps a lean from being a pick, in plain words."""
+    r, stat, line, over = b['r'], b['stat'], b['line'], want == 'Over'
+    if b['blocked']:
+        return b['blocked']
+    values = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
+    hits = [v > line if over else v < line for v in values]
+    checks = [(b['chance'] >= picks.OVER_AT, f'Chance is under {100 * picks.OVER_AT:.0f}%.'),
+              (len(values) >= 10, 'Fewer than 10 games.'),
+              (r['minutes'] >= 20, 'Under 20 projected minutes.'),
+              (r['status'] == 'active', 'He has an injury tag.'),
+              (not (over and r.get('blowout') and r['starter']), 'Starter in a likely blowout.'),
+              ((r['stats'][stat] > line) == over, 'The projection is on the other side.'),
+              (abs(r['stats'][stat] - line) <= max(3, .15 * line), 'The projection is too far from the line.')]
+    if len(hits) >= 10:
+        checks += [(sum(hits[:5]) >= 3, 'Last 5 games do not back it.'), (sum(hits[:10]) >= 6, 'Last 10 games do not back it.'),
+                   (sum(hits) / len(hits) >= .55, 'Season hit rate does not back it.')]
+    return next((text for ok, text in checks if not ok), 'Defense or teammate checks do not back it.')
+
+
+def _insights(groups, ctx):
     """Four boxes that open a player list; tapping outside the list closes it."""
+    note, event = _pick_notes(ctx), ctx['event']
     for title, avg, n, total, over, names in groups:
         title = title.replace('<br>', ' ')
         dot = '⚪' if not n else '🟢' if over else '🔴'
@@ -673,9 +727,14 @@ def _insights(groups):
             st.markdown(f'**{title}**')
             if not names:
                 st.caption(f'No one is projected 3% or more {"above" if over else "below"} his season average.')
-            for name, change, proj, usual, mins in names:
-                st.markdown(f'{name}  \n{proj:.1f} PRA vs {usual:.1f} season ({change:+.0f}%) · {mins:.0f} min')
-    st.caption('Tap a box to see the players. These compare projections with season averages, not with sportsbook lines.')
+            for name, change, proj, usual, mins, pid in names:
+                st.markdown(f'**{name}**  \n{proj:.1f} PRA vs {usual:.1f} season ({change:+.0f}%) · {mins:.0f} min'
+                            + f'  \n{note(name, over)}')
+                if st.button(f'Open {name} ›', key=f'go_{event["id"]}_{title}_{pid}', width='stretch'):
+                    st.session_state.edge_picked = f"{event['away_team']} at {event['home_team']}"
+                    st.session_state.edge_open_game = True
+                    _open(pid)
+    st.caption('Tap a box to see the players. The counts compare projections with season averages. Only ⭐ is a recommendation.')
 
 
 def _pace_card(ctx, rows):
@@ -737,7 +796,7 @@ def _today(ctx, rows):
     _injury_card(ctx, rows)
     _takeover(ctx, {tid: [r for r in rows if (r['player'].get('team') or {}).get('id') == tid] for tid in ctx['tids']})
     _html('<b>Key Insights</b>')
-    _insights(groups)
+    _insights(groups, ctx)
     st.caption('Players whose projected PRA is 3% or more above or below their own season average. Not a sportsbook edge.')
 
     _html('<b>Top Player Projections</b>')
@@ -862,9 +921,15 @@ def _side_finder(events, today, want):
             st.caption('No lines loaded for this game.' if not game_started(e) else 'Started, and no lines were saved.')
         elif not any(b['passes'] for b in found):
             st.caption(f'No {want.lower()} passes every check here.')
+            if found:
+                with st.expander('Closest ones, and why not'):
+                    for b in found[:3]:
+                        st.markdown(f'**{_name(b["r"]["player"])}** · {want} {b["line"]:g} {b["stat"]} · {100 * b["chance"]:.0f}%  \n'
+                                    f'{_why_not(ctx, b, want)}')
         for n, b in enumerate([b for b in found if b['passes']][:TOP_PER_GAME], 1):
             p = b['r']['player']
-            if _tap_row(f'find_{p["id"]}', _find_card(b, n, want)):
+            if _tap_row(f'find_{p["id"]}', _find_card(b, n, want),
+                        (ctx['day'].isoformat(), p['id'], f"{e['away_team']} at {e['home_team']}", _name(p))):
                 st.session_state.edge_picked = f"{e['away_team']} at {e['home_team']}"
                 _open(p['id'])
     st.caption('Green helps the over, red helps the under, yellow is neutral. Lines are the ones last loaded, so compare '
@@ -891,7 +956,8 @@ def _players(ctx, rows):
         cells = ''.join(f'<div>{r["stats"][s]:.1f}</div>' if r['base']['n'] and r['status'] not in OUT else '<div>—</div>' for s in MAIN)
         if _tap_row(f'p_{p["id"]}', f'<div class="row" style="{grid}">{_face(p["id"], 36)}'
                     f'<div style="text-align:left;overflow:hidden"><b>{_safe(_name(p))}</b><br><small>{cards.logo(_abbr(p), 14)} {_position(r)} · {"—" if r["status"] in OUT else f"{r['minutes']:.0f} min"}</small></div>'
-                    f'{cells}{_dot(r["status"])}</div>'):
+                    f'{cells}{_dot(r["status"])}</div>',
+                    (ctx['day'].isoformat(), p['id'], f"{event['away_team']} at {event['home_team']}", _name(p))):
             _open(p['id'])
 
 
@@ -1250,6 +1316,55 @@ def _why(ctx, r):
     return ' '.join(reasons) or 'Close to his recent and season form; nothing large is moving it.'
 
 
+def _why_card(ctx, r):
+    """What the saved lines say about him, and the reasons, before any of the detail."""
+    if r['status'] in OUT or not ctx.get('day'):
+        return
+    leans = []
+    for want in ('Over', 'Under'):
+        saved, found = _side_rows(ctx, [r], want)
+        leans += [(b['passes'], b['chance'], want, b) for b in found]
+    if not leans:
+        _box('<b>Why over or under</b><br><small>No saved sportsbook line leans either way for him yet. '
+             'Load lines on the Players page under Best overs or Best unders.</small>')
+        return
+    _, _, want, b = max(leans, key=lambda x: x[:2])
+    color = GREEN if want == 'Over' else RED
+    verdict = (f'<b style="color:{GREEN}">⭐ Recommended: passes every check</b>' if b['passes'] else
+               f'<b style="color:{AMBER}">Not a pick.</b> {_safe(_why_not(ctx, b, want))}')
+    dots = ''.join(f'<div><span style="color:{(RED, AMBER, GREEN)[v + 1]}">●</span> <b>{label}</b> {_safe(text)}</div>'
+                   for label, v, text in b['marks'])
+    _box(f'<b>Why it says {want.lower()}</b><br><b style="color:{color};font-size:1.15rem">{want} {b["line"]:g} {b["stat"]}</b> · '
+         f'{100 * b["chance"]:.0f}% <small>(projects {r["stats"][b["stat"]]:.1f})</small><br>{verdict}'
+         f'<div style="font-size:.8rem;margin-top:6px">{dots}</div><small>Green helps the over, red helps the under, yellow is neutral.</small>')
+
+
+def _favorite_button(ctx, r):
+    if not ctx.get('day'):
+        return
+    day, pid, event = ctx['day'].isoformat(), r['player']['id'], ctx['event']
+    on = any(f['pid'] == pid for f in picks.favorites(day))
+    if st.button("★ In today's favorites (tap to remove)" if on else "☆ Add to today's favorites", key=f'fav_{pid}', width='stretch'):
+        picks.toggle_favorite(day, pid, f"{event['away_team']} at {event['home_team']}", _name(r['player']))
+        st.rerun()
+
+
+def _favorites_list(events, today):
+    labels = {f"{e['away_team']} at {e['home_team']}": e for e in events}
+    days = {datetime.fromisoformat(e['commence_time'].replace('Z', '+00:00')).astimezone(CT).date().isoformat() for e in events}
+    saved = [f for d in sorted(days) for f in picks.favorites(d) if f['game'] in labels]
+    if not saved:
+        _box("No favorites for this day yet. Tap the <b>☆</b> beside a player on the Players page.")
+        return
+    for f in saved:
+        event = labels[f['game']]
+        label = f"{event.get('away_team_abbreviation')} at {event.get('home_team_abbreviation')}"
+        if st.button(f"★ {f['name']} · {label} ›", key=f"favopen_{f['pid']}", width='stretch'):
+            st.session_state.edge_picked = f['game']
+            _open(f['pid'])
+    st.caption("Favorites are kept on the app's server for now; an update or restart of the app can clear them.")
+
+
 def _player_detail(ctx, r):
     p, b, event, game = r['player'], r['base'], ctx['event'], ctx['game']
     pid = p['id']
@@ -1259,7 +1374,9 @@ def _player_detail(ctx, r):
     color = RED if status in OUT else AMBER if status != 'active' else GREEN
     start = game.get('start')
     _box(_game_card(event, game))
-    _insights(_banner(game, ctx['rows']))
+    _favorite_button(ctx, r)
+    _why_card(ctx, r)
+    _insights(_banner(game, ctx['rows']), ctx)
     _box('<div style="display:flex;gap:14px;align-items:center">'
          f'<img class="face" src="{cards.photo_url(pid)}" style="width:42%;max-width:170px;aspect-ratio:1;">'
          f'<div><b style="font-size:1.3rem">{_safe(_name(p))}</b> {cards.logo(code, 28)}<br><b>{_position(r)}</b> • {code}<br>'

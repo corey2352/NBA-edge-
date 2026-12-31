@@ -2,7 +2,7 @@
 from math import erf
 from datetime import date
 from statistics import mean, pstdev
-from core import STATS, minutes, name_key
+from core import STATS, minutes, name_key, blowout_chance
 from engine import baseline
 
 MAIN = ("pts", "reb", "ast")
@@ -504,6 +504,10 @@ def apply_zones(rows, points_by_player, opp_zones, league_zones):
 BIG_SPREAD = 9.0  # my cut-off for "heavily favored", not a proven number
 
 
+MAJOR_SPREAD = 13.0  # my cut-off for a major mismatch
+SMALL_CUT = 1.5      # most minutes a starter loses when the mismatch is not major
+
+
 def apply_blowout_risk(rows, spread):
     """Heavily favored games: starters on both sides are likely to sit late, so trim their minutes
     (up to 4) and mark them so they are never called overs. The bench picks some of it up."""
@@ -522,12 +526,12 @@ def apply_blowout_risk(rows, spread):
 
     starters = [r for r in rows if r["starter"] and r["minutes"] > trim]
     bench = [r for r in rows if not r["starter"] and r["minutes"] >= 8]
-    chance = min(.45, .08 + max(0.0, abs(spread) - 3) * .025)  # rough odds it really gets out of hand
+    chance = blowout_chance(spread)
     taken = 0.0
     for r in starters:
         loss = (r.get("base") or {}).get("blowout_loss")
         own = trim if loss is None else min(4.0, max(0.0, loss) * chance)  # his own habit when we know it
-        own = min(own, r["minutes"])
+        own = min(own, r["minutes"], SMALL_CUT if abs(spread) < MAJOR_SPREAD else 4.0)
         shift(r, -own)
         r["blowout"], r["blowout_trim"] = True, own
         taken += own

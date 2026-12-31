@@ -1,4 +1,5 @@
 """Pure logic: no network, no UI."""
+import math
 from datetime import datetime
 from statistics import median, median_low, multimode
 from zoneinfo import ZoneInfo
@@ -167,3 +168,14 @@ def game_started(event, now=None):
     except (KeyError, ValueError):
         return False
     return start <= (now or datetime.now(CT))
+
+
+def blowout_chance(spread, margin=20, swing=13.0):
+    """Estimated chance, before tip, that either team wins by `margin` or more. Treats the final margin as a
+    bell curve around the spread; a `swing` of 13 points is an assumption about NBA games, not fitted here."""
+    if spread is None:
+        return None
+    def below(x):
+        return 0.5 * (1 + math.erf((x - abs(spread)) / (swing * math.sqrt(2))))
+    cut = margin - 0.5
+    return (1 - below(cut)) + below(-cut)
