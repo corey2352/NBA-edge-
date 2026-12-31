@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v53"
+VERSION = "v54"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -1714,9 +1714,9 @@ def _picks_card(ctx, rows):
                 st.info('No player lines are posted for this game yet.')
                 return
             st.rerun()
-    st.caption('A best pick needs 58%+ chance, 55% of his season on that side (his last 10 only has to agree), 20+ minutes, '
-               'no injury tag, no foul or turnover risk for an over, and no blowout risk for a starter over. Overs need a soft defense and unders a tough one; '
-               'a neutral defense works only when his minutes, shooting or trend back that side.')
+    st.caption('A best pick needs 58%+ chance, 55% of his season on that side plus 3 of his last 5 and 6 of his last 10, 20+ minutes, '
+               'no injury tag, no foul or turnover risk for an over, and no blowout risk for a starter over. Overs need a soft defense and unders a tough one, '
+               'and his minutes, shooting and trend must not lean the other way.')
 
 
 def _save_slate(events, today):

@@ -472,7 +472,8 @@ def test_best_picks_need_research_behind_them():
     assert good(history=hot[:9]) is None
     assert good(minutes=15) is None
     assert good(status="questionable") is None
-    assert good(tiers=[-1]) is None and good(tiers=[]) is None and good(tiers=[0])
+    assert good(tiers=[-1]) is None and good(tiers=[]) is None and good(tiers=[0]) is None
+    assert good(history=[18]*3 + [24]*9) is None  # last five do not back the over
     assert good(tiers=[1], full_strength=[10] * 6) is None
     assert good(blowout_starter=True) is None
     assert good(chance=.55) is None
@@ -518,19 +519,16 @@ def test_defense_splits_by_exact_position_only_when_nearly_everyone_has_one():
     assert model.position_key(ranks, "SF") == "SF" and model.position_key({}, "SF") == "F"
 
 
-def test_neutral_defense_goes_either_way_only_with_production_behind_it():
+def test_each_side_needs_the_matching_defense_and_no_lean_against():
     import picks
     up = [{"fga": 18, "fgm": 10}] * 5 + [{"fga": 14, "fgm": 6}] * 10
     flat = [{"fga": 15, "fgm": 7}] * 15
-    def marks(tier, games, minutes=32):
-        return picks.signals([tier], minutes, 32, games, True, False)
+    def marks(tier, games):
+        return picks.signals([tier], 32, 32, games, True, False)
     assert not picks.veto("Over", marks(1, flat)) and picks.veto("Under", marks(1, flat))
     assert not picks.veto("Under", marks(-1, flat)) and picks.veto("Over", marks(-1, flat))
-    assert not picks.veto("Over", marks(0, up)) and picks.veto("Under", marks(0, up))
-    assert not picks.veto("Under", marks(0, list(reversed(up))))
-    assert picks.veto("Over", marks(0, flat)) and picks.veto("Under", marks(0, flat))
-    trend = picks.signals([0], 30, 30, flat, False, False, None, (8.0, 6.0))
-    assert not picks.veto("Over", trend) and picks.veto("Under", trend)
+    assert picks.veto("Over", marks(0, up)) and picks.veto("Under", marks(0, flat))  # neutral is out
+    assert picks.veto("Under", marks(-1, up))  # tough, but he is shooting more and better
     met = lambda a, n: picks.signals([0], 30, 30, flat, False, False, (a, n))[-1][1]
     assert met(3, 3) == 1 and met(0, 4) == -1 and met(2, 4) == 0 and met(2, 2) == 0
 

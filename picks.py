@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v53"
+VERSION = "v54"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -242,18 +242,18 @@ def research(line, projection, chance, history, minutes, status, tiers, blowout_
     wins = [(v > line) if over else (v < line) for v in history]
     if len(wins) < 10 or minutes < 20 or status != "active" or sure < OVER_AT:
         return None
-    recent, season = sum(wins[:10]) / 10, sum(wins) / len(wins)
-    if recent < .5 or season < .55:  # the season carries it; recent games only have to agree
+    last5, recent, season = sum(wins[:5]) / 5, sum(wins[:10]) / 10, sum(wins) / len(wins)
+    if last5 < .6 or recent < .6 or season < .55:  # recent games and the season must all be on this side
         return None
     if over and full_strength is not None and len(full_strength) >= 5:
         if sum(v > line for v in full_strength) / len(full_strength) < .5:
             return None  # his overs came mostly while a key teammate was missing
-    if not tiers or (sum(tiers) < 0 if over else sum(tiers) > 0) or (over and blowout_starter):
+    if not tiers or (sum(tiers) <= 0 if over else sum(tiers) >= 0) or (over and blowout_starter):
         return None
     if abs(projection - line) > max(3, .3 * line):
         return None  # too far from the book: it probably knows something this model does not
     color = "green" if sum(tiers) > 0 else "red" if sum(tiers) < 0 else "yellow"
-    summary = (f"Last 10: {sum(wins[:10])}/10 · Season {100 * season:.0f}% · Proj {projection:.1f} · "
+    summary = (f"Last 5: {sum(wins[:5])}/5 · Last 10: {sum(wins[:10])}/10 · Season {100 * season:.0f}% · Proj {projection:.1f} · "
                f"{minutes:.0f} min · Defense {color}")
     return round((sure + .5 * recent + 1.5 * season) / 3, 3), summary
 
@@ -351,8 +351,7 @@ def missing_rebounders(players, hist, statuses, team_id):
 
 
 def veto(pick, marks):
-    """Soft defense suits an over and tough suits an under. Neutral can go either way,
-    but only when his production backs that side."""
+    """An over needs a soft defense and an under a tough one, and the other checks must not lean the other way."""
     if pick not in ("Over", "Under"):
         return ""
     way = 1 if pick == "Over" else -1
@@ -367,12 +366,10 @@ def veto(pick, marks):
             return "Bench player in a likely blowout can get extra minutes, so the under is not recommended."
         if "Minutes" in more:
             return "He is projected for more minutes than usual, so the under is not recommended."
-    defense = marks[0][1] * way
-    if defense > 0:
-        return ""
-    if defense < 0:
-        return f"The defense is {'tough' if way > 0 else 'soft'} for this, so the {pick.lower()} is not recommended."
+    if marks[0][1] * way <= 0:
+        needed = "soft" if way > 0 else "tough"
+        return f"The {pick.lower()} needs a {needed} defense for this, so it is not recommended."
     others = [(label, value * way) for label, value, _ in marks[1:]]
-    if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < 1:
-        return f"Neutral defense, and his production does not back the {pick.lower()} enough."
+    if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < 0:
+        return f"The other checks do not favor the {pick.lower()}, so it is not recommended."
     return ""
