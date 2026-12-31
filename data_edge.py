@@ -235,7 +235,7 @@ def parse_gamelog(payload) -> list:
                              "tov": _number(stat.get("TO")),
                              "pf": _number(stat.get("PF")) if "PF" in stat else None,
                              "team": dict(TEAM_BY_ID.get(mine, {"id": mine})),
-                             "game": {"id": event_id, "date": str(game.get("gameDate", ""))[:10],
+                             "game": {"id": event_id, "date": _us_date(game.get("gameDate")),
                                       "home_team_id": other if away else mine,
                                       "visitor_team_id": mine if away else other},
                              "source": "ESPN"})
@@ -246,6 +246,16 @@ def parse_gamelog(payload) -> list:
 def _player_log(player_id: int, season: int) -> list:
     start = int(_season_label(season).split("-")[0])  # ESPN names a season by its end year
     return parse_gamelog(_fetch("ESPN", f"{ESPN_WEB}/athletes/{player_id}/gamelog", {"season": start + 1}))
+
+
+def _us_date(raw):
+    """ESPN stamps games in UTC, so an evening game would show as the next day. Use the Central date."""
+    text = str(raw or "")
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text[:10]
+    return when.astimezone(ZoneInfo("America/Chicago")).date().isoformat() if when.tzinfo else text[:10]
 
 
 def logs(ids: tuple, season) -> dict:

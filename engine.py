@@ -29,16 +29,23 @@ def _per_minute(rows, key):
 
 
 BLOWOUT_MARGIN = 20  # my cut-off for a game that "turned out to be a blowout"
-BLOWOUT_SPREAD = 9.0  # tonight counts as a likely blowout at this spread
 
 
-def minutes_games(played, blowout_night=False):
-    """Games the minutes projection learns from. Lopsided games distort playing time, so they are left out
-    unless tonight looks lopsided too. Too few close games: use them all."""
-    if blowout_night:
-        return played
+def minutes_games(played):
+    """Games the minutes projection learns from. Lopsided games are left out, and tonight's blowout risk is
+    added separately so it is not counted twice. Too few close games: use them all."""
     close = [g for g in played if (g.get('margin') or 0) < BLOWOUT_MARGIN]
     return close if len(close) >= 5 else played
+
+
+def blowout_habit(played):
+    """(minutes he loses in 20+ point games compared with closer ones, how many such games).
+    None until there are 3 lopsided and 5 closer games. Negative means he plays more in them."""
+    wide = [minutes(g) for g in played if (g.get('margin') or 0) >= BLOWOUT_MARGIN]
+    close = [minutes(g) for g in played if g.get('margin') is not None and g['margin'] < BLOWOUT_MARGIN]
+    if len(wide) < 3 or len(close) < 5:
+        return None, len(wide)
+    return average(close) - average(wide), len(wide)
 
 
 def expected_playing_time(played):
@@ -64,7 +71,7 @@ def steady_points_rate(played, weighted, fallback):
     return volume * (.7 * season + .3 * recent)
 
 
-def baseline(logs, blend=None, blowout_night=False):
+def baseline(logs, blend=None):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
     Rates: season 40%, last 20 30%, last 10 20%, last 5 10%. Recent windows overlap the season on purpose.
@@ -86,7 +93,8 @@ def baseline(logs, blend=None, blowout_night=False):
     def rate(rows, key):
         total_mins = sum(minutes(g) for g in rows)
         return sum(float(g.get(key) or 0) for g in rows) / total_mins if total_mins else 0.0
-    usable = minutes_games(played, blowout_night)
+    usable = minutes_games(played)
+    loss, wide_games = blowout_habit(played)
     expected_minutes = expected_playing_time(usable)
     rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
     rates['PTS'] = steady_points_rate(played, weighted, rates['PTS'])
@@ -129,7 +137,7 @@ def baseline(logs, blend=None, blowout_night=False):
     else:
         cold_factor = hot_factor = 0.0
 
-    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played), 'blowouts_skipped': len(played) - len(usable),
+    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played), 'blowouts_skipped': len(played) - len(usable), 'blowout_loss': loss, 'blowout_games': wide_games,
             'fga': fga_rate * expected_minutes, 'fg3a': fg3a_rate * expected_minutes,
             'fta': fta_rate * expected_minutes, 'two_pa': two_pa,
             'fg_pct': fg_pct, 'fg2_pct': fg2_pct, 'fg3_pct': fg3_pct, 'ft_pct': ft_pct,
@@ -251,8 +259,7 @@ def recent_share(players, logs, n=10):
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None, blend=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
-    lopsided = spread is not None and abs(spread) >= BLOWOUT_SPREAD
-    bases = {p['id']: baseline(logs.get(p['id'], []), blend, lopsided) for p in players}
+    bases = {p['id']: baseline(logs.get(p['id'], []), blend) for p in players}
     active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}

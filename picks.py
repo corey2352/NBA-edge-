@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v51"
+VERSION = "v53"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -334,6 +334,22 @@ def risk_marks(games):
     return out
 
 
+def bench_mark(boost):
+    return [("Blowout", 1, "bench may get extra minutes")] if boost else []
+
+
+def missing_rebounders(players, hist, statuses, team_id):
+    """Opponents who are not playing and usually pull 7+ rebounds in 20+ minutes (my cut-offs)."""
+    out = []
+    for p in players:
+        if (p.get("team") or {}).get("id") != team_id or statuses.get(p["id"]) not in ("out", "long-term out", "not playing"):
+            continue
+        games = [g for g in hist.get(p["id"], []) if minutes(g) > 0][:10]
+        if games and sum(map(minutes, games)) / len(games) >= 20 and sum(g.get("reb") or 0 for g in games) / len(games) >= 7:
+            out.append(f"{p.get('first_name', '')} {p.get('last_name', '')}".strip() or "a key rebounder")
+    return out
+
+
 def veto(pick, marks):
     """Soft defense suits an over and tough suits an under. Neutral can go either way,
     but only when his production backs that side."""
@@ -343,6 +359,14 @@ def veto(pick, marks):
     risky = [label.lower()[:-1] for label, value, _ in marks if label in ("Fouls", "Turnovers") and value < 0]
     if way > 0 and risky:  # an under is helped by lost minutes, an over is not
         return f"{' and '.join(risky).capitalize()} risk could cut his minutes, so the over is not recommended."
+    if way < 0:
+        if any(label == "Rebounder out" for label, _, _ in marks):
+            return "The other team is missing a key rebounder, so the rebound under is not recommended."
+        more = {label for label, value, _ in marks if label in ("Blowout", "Minutes") and value > 0}
+        if "Blowout" in more:
+            return "Bench player in a likely blowout can get extra minutes, so the under is not recommended."
+        if "Minutes" in more:
+            return "He is projected for more minutes than usual, so the under is not recommended."
     defense = marks[0][1] * way
     if defense > 0:
         return ""

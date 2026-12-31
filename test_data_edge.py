@@ -642,14 +642,21 @@ def test_defense_counts_shots_allowed_to_a_position():
     assert ("Shots allowed", 1, "19.0 a game to his position (#27)") in marks
 
 
-def test_blowout_games_do_not_set_minutes_unless_tonight_is_one():
+def test_blowout_minutes_follow_the_players_own_habit():
+    import model
     from engine import baseline
     def game(i, mins, margin):
         return {"min": str(mins), "pts": mins, "reb": 5, "ast": 5, "fga": 10, "fgm": 5, "margin": margin, "game": {"date": f"d{i}"}}
-    logs = [game(i, 22, 30) for i in range(4)] + [game(i, 34, 6) for i in range(4, 16)]
-    normal, lopsided = baseline(logs), baseline(logs, blowout_night=True)
-    assert normal["minutes"] == 34 and normal["blowouts_skipped"] == 4
-    assert lopsided["minutes"] < 33 and lopsided["blowouts_skipped"] == 0
+    def logs(wide):
+        return [game(i, wide, 30) for i in range(4)] + [game(i, 34, 6) for i in range(4, 16)]
+    sits, stays, unknown = baseline(logs(24)), baseline(logs(34)), baseline([game(i, 34, 6) for i in range(12)])
+    assert sits["minutes"] == 34 and sits["blowouts_skipped"] == 4
+    assert sits["blowout_loss"] == 10 and stays["blowout_loss"] == 0 and unknown["blowout_loss"] is None
+    def row(base):
+        return {"starter": True, "minutes": 34, "base": base, "stats": {"PTS": 20.0}, "scenarios": {}}
+    a, b, c = model.apply_blowout_risk([row(sits), row(stays), row(unknown)], -10.5)
+    assert 2.5 < a["blowout_trim"] < 3 and b["blowout_trim"] == 0 and round(c["blowout_trim"], 2) == 1.57
+    assert a["blowout"] and b["blowout"]  # starter overs stay ruled out either way
     assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
 
 
@@ -666,3 +673,32 @@ def test_foul_and_turnover_risk_block_overs_only():
         marks = soft + picks.risk_marks(games)
         assert word in picks.veto("Over", marks) and not picks.veto("Under", [("Defense", -1, "Tough")] + marks[1:])
     assert not picks.veto("Over", soft + picks.risk_marks(clean))
+
+
+def test_no_unders_when_minutes_are_going_up():
+    import model, picks
+    tough = [("Defense", -1, "Tough")]
+    assert not picks.veto("Under", tough)
+    assert "blowout" in picks.veto("Under", tough + picks.bench_mark(2.0))
+    assert "more minutes" in picks.veto("Under", tough + [("Minutes", 1, "24 projected vs 20 usual")])
+    assert picks.bench_mark(0.0) == []
+    def row(starter):
+        return {"starter": starter, "minutes": 28 if starter else 18, "stats": {"PTS": 10.0}, "scenarios": {}}
+    rows = model.apply_blowout_risk([row(True), row(False)], -10.5)
+    assert round(rows[0]["blowout_trim"], 2) == 1.57 and rows[0]["blowout_boost"] == 0 and rows[1]["blowout_boost"] > 0
+
+
+def test_missing_opposing_rebounder_blocks_rebound_unders():
+    import picks
+    players = [{"id": "c", "team": {"id": 2}, "first_name": "Big", "last_name": "Man"}, {"id": "g", "team": {"id": 2}}]
+    hist = {"c": [{"min": "30", "reb": 11}] * 5, "g": [{"min": "30", "reb": 3}] * 5}
+    assert picks.missing_rebounders(players, hist, {"c": "out", "g": "out"}, 2) == ["Big Man"]
+    assert picks.missing_rebounders(players, hist, {}, 2) == []
+    marks = [("Defense", -1, "Tough"), ("Rebounder out", 1, "x")]
+    assert "rebounder" in picks.veto("Under", marks) and not picks.veto("Under", marks[:1])
+
+
+def test_game_dates_are_us_dates():
+    import data_edge
+    assert data_edge._us_date("2026-12-30T03:30:00.000+00:00") == "2026-12-29"
+    assert data_edge._us_date("2026-12-30") == "2026-12-30" and data_edge._us_date(None) == ""

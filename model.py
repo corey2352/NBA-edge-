@@ -491,7 +491,7 @@ def apply_blowout_risk(rows, spread):
     """Heavily favored games: starters on both sides are likely to sit late, so trim their minutes
     (up to 4) and mark them so they are never called overs. The bench picks some of it up."""
     for r in rows:
-        r["blowout"], r["blowout_trim"] = False, 0.0
+        r["blowout"], r["blowout_trim"], r["blowout_boost"] = False, 0.0, 0.0
     if spread is None or abs(spread) < BIG_SPREAD:
         return rows
     trim = min(4.0, (abs(spread) - 6) * .35)
@@ -505,11 +505,18 @@ def apply_blowout_risk(rows, spread):
 
     starters = [r for r in rows if r["starter"] and r["minutes"] > trim]
     bench = [r for r in rows if not r["starter"] and r["minutes"] >= 8]
+    chance = min(.45, .08 + max(0.0, abs(spread) - 3) * .025)  # rough odds it really gets out of hand
+    taken = 0.0
     for r in starters:
-        shift(r, -trim)
-        r["blowout"], r["blowout_trim"] = True, trim
+        loss = (r.get("base") or {}).get("blowout_loss")
+        own = trim if loss is None else min(4.0, max(0.0, loss) * chance)  # his own habit when we know it
+        own = min(own, r["minutes"])
+        shift(r, -own)
+        r["blowout"], r["blowout_trim"] = True, own
+        taken += own
     for r in bench:
-        shift(r, min(3.0, trim * len(starters) / len(bench)))
+        r["blowout_boost"] = min(3.0, taken / len(bench))
+        shift(r, r["blowout_boost"])
     return rows
 
 
