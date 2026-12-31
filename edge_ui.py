@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v57"
+VERSION = "v59"
 NAV = ['Today', 'Players', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -1037,6 +1037,26 @@ def _minutes_card(ctx, r):
          f'<div style="border-top:1px solid #223457;margin:8px 0 6px"></div><small>{math}</small>{free}')
 
 
+def _per_minute_card(r):
+    """Every stat per minute, so the projection can be checked by hand."""
+    games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]
+    if r['status'] in OUT or not games or not r['minutes']:
+        return
+    def rate(key, part):
+        rows = [g for g in part if g.get(key) is not None]
+        total = sum(map(minutes, rows))
+        return f'{sum(g[key] for g in rows) / total:.2f}' if total else '—'
+    body = []
+    for label, key in (('PTS', 'pts'), ('REB', 'reb'), ('AST', 'ast'), ('3PM', 'fg3m'), ('Shots', 'fga'),
+                       ('3PT tries', 'fg3a'), ('FT tries', 'fta'), ('STL', 'stl'), ('BLK', 'blk'), ('TO', 'tov')):
+        used = f'<b>{r["stats"][label] / r["minutes"]:.2f}</b>' if label in MAIN[:3] else '—'
+        body.append([label, used, rate(key, games), rate(key, games[:10]), rate(key, games[:5])])
+    sums = ' · '.join(f'{s} {r["stats"][s] / r["minutes"]:.2f} × {r["minutes"]:.1f} = <b>{r["stats"][s]:.1f}</b>' for s in MAIN[:3])
+    _box('<b>Per minute</b>' + _table(['Stat', 'Tonight', 'Season', 'L10', 'L5'], body)
+         + f'<small>{sums}<br>PRA = <b>{r["stats"]["PRA"]:.1f}</b>. "Tonight" includes matchup and teammate changes; the '
+           'other columns are his raw numbers.</small>')
+
+
 def _steps_card(r):
     """Where the number came from, one adjustment at a time."""
     steps = r.get('steps') or []
@@ -1053,6 +1073,30 @@ def _steps_card(r):
         last = (stats, mins)
     body.append(['<b>Projection</b>'] + [f'<b>{r["stats"][s]:.1f}</b>' for s in MAIN[:3]])
     _box('<b>How this projection was built</b>' + _table(['Step', 'PTS', 'REB', 'AST'], body))
+
+
+def _teammate_note(ctx, r):
+    """Say right beside the projection what the missing teammates changed."""
+    if r['status'] in OUT:
+        return
+    team = (r['player'].get('team') or {}).get('id')
+    scorers = picks.missing_scorers(ctx.get('players') or [], ctx.get('hist') or {}, ctx.get('statuses') or {},
+                                    team, r['player']['id'])
+    by_id = {p['id']: p for p in ctx.get('players') or []}
+    ids = sorted({i for group, _ in r.get('out_rates') or [] for i in group})
+    names = [_safe(_name(by_id[i])) for i in ids if i in by_id]
+    if not names:
+        if scorers:
+            _box(f'<b style="color:{AMBER}">⚠ Out: {_safe(", ".join(scorers))}</b><br><small>Not enough games without them to measure '
+                 'his change (3 with and 3 without are needed), so the projection may be low.</small>')
+        return
+    change = {}
+    for before, after in zip(r.get('steps') or [], (r.get('steps') or [])[1:]):
+        if after[0] == 'Teammates who are out':
+            change = {s: after[1][s] - before[1][s] for s in MAIN[:3]}
+            change['MIN'] = after[2] - before[2]
+    moved = ' · '.join(f'{s} {v:+.1f}' for s, v in change.items() if abs(v) >= .05) or 'no real change'
+    _box(f'<b style="color:{GREEN}">Out: {", ".join(names)}</b><br><small>Already in the projection: {moved}</small>')
 
 
 def _stat_tiles(r):
@@ -1237,7 +1281,9 @@ def _player_detail(ctx, r):
     opponent = next((mapping.get(n) for n in (event['away_team'], event['home_team']) if mapping.get(n) != team_id), None)
     codes = {t['id']: t['abbreviation'] for t in teams()}
     _minutes_card(ctx, r)
+    _per_minute_card(r)
     _steps_card(r)
+    _teammate_note(ctx, r)
     _stat_tiles(r)
     mates = []
     for mate in sorted((m for m in ctx['players'] if m['id'] != pid and (m.get('team') or {}).get('id') == team_id),
@@ -1249,6 +1295,7 @@ def _player_detail(ctx, r):
                                                chance=lambda s, line_, book: _chance_box(ctx, r, s, line_, book))
     projected = player.projection(r, stat)
     st.markdown('#### Projection')
+    _teammate_note(ctx, r)
     games = b['splits']['Season']
     history = [player.value(g, stat) for g in games if minutes(g) > 0]
     odds = model.over_chance(history, projected, chosen_line)

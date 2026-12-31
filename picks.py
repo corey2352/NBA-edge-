@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v57"
+VERSION = "v59"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
