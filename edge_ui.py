@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v72"
+VERSION = "v73"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -317,12 +317,13 @@ def _load(event, today, with_defense=True, finished=None):
     if finished:  # grading a past game: nothing from that game or later may feed the projection
         hist, actual, sat = model.before_game(hist, players, finished)
     ranks, drawn, zones, zone_points = None, {}, {}, {}
-    recent_ranks, window = {}, 'season'
+    recent_ranks, window, season_ranks = {}, 'season', {}
     try:
         with st.spinner('Loading what every team allows (about a minute the first time)'):
             table = shots.league(today.isoformat())
             ranks, drawn, zones = table['positions'], table.get('fta', {}), table.get('zones', {})
             recent_ranks, window = table.get('positions_recent', {}), table.get('window', 'season')
+            season_ranks = table.get('positions_season', {})
             margins = table.get('margins', {})
             for games in hist.values():  # mark how lopsided each past game was, for the minutes projection
                 for g in games:
@@ -345,7 +346,7 @@ def _load(event, today, with_defense=True, finished=None):
         game = {**game, **dict.fromkeys(odds_keys), **_pregame_odds().get(event['id'], {})}
     elif game.get('spread') is not None or game.get('total') is not None:
         _pregame_odds()[event['id']] = {k: game.get(k) for k in odds_keys}
-    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'previous': previous, 'recent_ranks': recent_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
+    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'previous': previous, 'recent_ranks': recent_ranks, 'season_ranks': season_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
             'day': today, 'season': season}
 
 
@@ -1261,13 +1262,15 @@ def _defense_card(ctx, r, team_id, opponent_code):
         allowed, rank = found[stat]
         label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
         later = [recent.get(n, {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1] for n in ('L10', 'L5')]
-        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g</small>', place(rank), *map(place, later),
-                     f'<b style="color:{color}">{label}</b>'])
+        whole = (ctx.get('season_ranks') or {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1]
+        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g lately</small>', place(whole), *map(place, later),
+                     f'<b style="color:{color}">{label} #{rank}</b>'])
     moves = [f'{s} {100 * (v - 1):+.1f}%' for s, v in (r.get('defense_factors') or {}).items() if s in MAIN[:3] and abs(v - 1) >= .0005]
     _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b>'
-         + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5', 'Strength'], body)
+         + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5', 'Now'], body)
          + f'<small>Projection change from this: {", ".join(moves) or "none"}.<br>'
-         + ('Color and projection go by the season rank. ' if season else '*The full season would not load, so this goes by the last 10. ')
+         + 'Now, the color, the projection and the picks go by the last 10 and last 5 games combined. The season is shown to compare. '
+         + ('' if season else '*The full season would not load, so this column is the last 10. ')
          + 'Rank 1 is toughest, 30 softest.'
          + (f' ESPN exact positions were not available, so this covers all {role}.' if group in ('G', 'F') else '') + '</small>')
 
@@ -1560,7 +1563,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
             st.dataframe(table, hide_index=True, width="stretch")
         else:
             st.info('No games found for this defense.')
-    st.caption('Rank 1 allows the least, 30 the most. From this season\'s box scores.')
+    st.caption('Rank 1 allows the least, 30 the most. From the last 10 and last 5 games.')
 
 
 def _volume(ctx, team_rows, full_rows):

@@ -243,9 +243,22 @@ def _load_games(day, days_back):
     return recent, data, {i: v[2] for i, v in found.items() if v[2] is not None}
 
 
+def recent_allowed(l10, l5):
+    """What each defense has allowed lately: half its last 10 games and half its last 5, ranked again.
+    The newest five games therefore count three times as much as the five before them."""
+    out = {}
+    for group, teams in l10.items():
+        newer = l5.get(group, {})
+        allowed = {team: {k: (value + newer.get(team, {}).get(k, (value,))[0]) / 2 for k, (value, _) in stats.items()}
+                   for team, stats in teams.items()}
+        keys = tuple(k for k in next(iter(allowed.values()), {}) if all(k in t for t in allowed.values()))
+        out[group] = _ranked(allowed, keys)
+    return out
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def league(day: str):
-    """What every team has allowed: by position over the season (plus last 10 and last 5),
+    """What every team has allowed: by position lately (with last 10, last 5 and the season to compare),
     by zone and shot type over the last 10."""
     today = date.fromisoformat(day)
     opening = date(today.year if today.month >= 10 else today.year - 1, 10, 15)
@@ -265,9 +278,11 @@ def league(day: str):
         zones[team] = {z: sum(s[4] for i in used for s in data[i][0] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
                        for z in (*ZONES, *HOW)}
         fta[team] = sum(1 for i in used for s in data[i][0] if s[1] == team and s[2] == "FT") / len(used)
+    l10, l5 = position_ranks(recent, data, 10, spots), position_ranks(recent, data, 5, spots)
     return {"zones": _ranked(zones, (*ZONES, *HOW)),
-            "positions": position_ranks(recent, data, None if window == "season" else 10, spots),
-            "positions_recent": {"L10": position_ranks(recent, data, 10, spots), "L5": position_ranks(recent, data, 5, spots)},
+            "positions": recent_allowed(l10, l5),  # projections, colors and picks go by this
+            "positions_season": position_ranks(recent, data, None if window == "season" else 10, spots),
+            "positions_recent": {"L10": l10, "L5": l5},
             "window": window, "margins": margins, "fta": fta, "games": len(wanted)}
 
 

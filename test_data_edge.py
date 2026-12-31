@@ -809,3 +809,10 @@ def test_no_under_star_when_a_key_teammate_sits():
     marks = [("Defense", -1, "")] + mark(row(7))
     assert "without Key Guard" in picks.veto("Under", marks)
     assert not picks.veto("Over", [("Defense", 1, "")] + mark(row(7)))
+
+
+def test_defense_goes_by_recent_games_not_the_season():
+    import shots, model
+    table = lambda a, b: {"SG": {"x": {"AST": (a, 1)}, "y": {"AST": (b, 2)}}}
+    out = shots.recent_allowed(table(3.0, 4.0), table(6.0, 4.0))
+    assert out["SG"]["x"]["AST"] == (4.5, 2) and out["SG"]["y"]["AST"] == (4.0, 1)
