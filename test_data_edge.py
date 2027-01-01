@@ -837,3 +837,27 @@ def test_results_filter_and_pregame_chance():
     assert edge_ui._filtered(rows, "All", "All") == [rows[1], rows[0], rows[2]]
     assert edge_ui._filtered(rows, "⭐ Best picks", "Winners") == [rows[0]]
     assert edge_ui._filtered(rows, "Other leans", "Losers") == [rows[1]]
+
+
+def test_over_needs_recent_defense_and_main_zone_not_tough():
+    import picks
+    flat = [{"fga": 15, "fgm": 7}] * 15
+    def marks(season, l10, l5, zone):
+        return picks.signals([season], 32, 32, flat, True, False) + picks.over_marks(
+            [("L10", l10), ("L5", l5)], ("Paint", zone))
+    assert not picks.veto("Over", marks(1, 0, 1, 0))
+    assert "last 10" in picks.veto("Over", marks(1, -1, 1, 1))
+    assert "last 5" in picks.veto("Over", marks(1, 1, -1, 1))
+    assert "in his main shot zone" in picks.veto("Over", marks(1, 1, 1, -1))
+    assert picks.veto("Over", marks(-1, 1, 1, 1))  # tough for the season, even if soft lately
+    assert picks.veto("Under", marks(-1, 1, 1, 1)) == picks.veto("Under", marks(-1, -1, -1, -1)) == ""
+    assert bool(picks.veto("Over", marks(0, 1, 1, 1))) == bool(picks.veto("Over", marks(0, 0, 0, 0)))  # green adds nothing
+
+
+def test_over_defense_reads_recent_ranks_and_main_zone():
+    import edge_ui
+    ctx = {"tids": [1, 2], "ranks": {}, "recent_ranks": {"L10": {"G": {2: {"PTS": (20, 5)}}}, "L5": {"G": {2: {"PTS": (25, 25)}}}},
+           "zone_points": {7: {"Paint": 40, "Above the break 3": 12}}, "zones": {2: {"Paint": (30, 3)}}}
+    r = {"player": {"id": 7, "position": "G", "team": {"id": 1}}}
+    assert edge_ui._over_defense(ctx, r, "PTS", ("pts",)) == ([("L10", -1), ("L5", 1)], ("Paint", -1))
+    assert edge_ui._over_defense(ctx, r, "REB", ("reb",)) == ([], None)

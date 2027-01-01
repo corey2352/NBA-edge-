@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v83"
+VERSION = "v84"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -433,6 +433,19 @@ def recent_minutes_mark(games, projected):
     return []
 
 
+OVER_ONLY = ("Defense L10", "Defense L5", "Shot zone")  # each can only stop an over
+
+
+def over_marks(recent, zone):
+    """recent: [(label, color)] for the last 10 and last 5 ranks against his position. zone: (name, color) of the
+    zone where he scores most, or None. 1 green, 0 yellow, -1 red."""
+    words = ("tough", "neutral", "soft")
+    out = [(f"Defense {label}", color, f"{words[color + 1]} against his position") for label, color in recent]
+    if zone:
+        out.append(("Shot zone", zone[1], f"{words[zone[1] + 1]} in the {zone[0]}, where he scores most"))
+    return out
+
+
 def veto(pick, marks):
     """Soft defense suits an over and tough suits an under. Neutral is fine for an over when nothing
     else leans against it; a neutral under still needs his production behind it."""
@@ -451,13 +464,19 @@ def veto(pick, marks):
         more = {label for label, value, _ in marks if label == "Blowout" and value > 0}
         if "Blowout" in more:
             return "Bench player in a likely blowout can get extra minutes, so the under is not recommended."
+    if way > 0:
+        bad = [label for label, value, _ in marks if label in OVER_ONLY and value < 0]
+        if bad and marks[0][1] >= 0:  # a tough season rank has its own message below
+            names = {"Defense L10": "the last 10", "Defense L5": "the last 5", "Shot zone": "his main shot zone"}
+            return f"The defense is tough over {' and '.join(names[b] for b in bad)}, so the over is not recommended." \
+                .replace("over his main", "in his main").replace("and his main shot zone", "and in his main shot zone")
     defense = marks[0][1] * way
     if defense > 0:
         return ""
     if defense < 0:
         return f"The defense is {'tough' if way > 0 else 'soft'} for this, so the {pick.lower()} is not recommended."
     # extra minutes are already in an under's projection, so they are not counted against it a second time
-    others = [(label, value * way) for label, value, _ in marks[1:] if not (way < 0 and label == "Minutes" and value > 0)]
+    others = [(label, value * way) for label, value, _ in marks[1:] if label not in OVER_ONLY and not (way < 0 and label == "Minutes" and value > 0)]
     if any(label in ("Shots", "Form") and value < 0 for label, value in others) or sum(v for _, v in others) < (0 if way > 0 else 1):
         return f"Neutral defense, and his production does not back the {pick.lower()} enough."
     return ""

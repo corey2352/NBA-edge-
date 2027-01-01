@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v83"
+VERSION = "v84"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -867,7 +867,7 @@ def _side_rows(ctx, rows, want):
                                r.get('no_over', False), _full_strength(ctx, r, parts))
         passes = bool(found) and not blocked and (r['stats'][stat] > line) == (want == 'Over')
         way = 1 if want == 'Over' else -1
-        net = sum(v for _, v, _ in marks) * way
+        net = sum(v for label, v, _ in marks if label not in picks.OVER_ONLY) * way
         score = (passes, not blocked, chance + .03 * net)
         if x['pid'] not in best or score > best[x['pid']]['score']:
             best[x['pid']] = {'score': score, 'r': r, 'stat': stat, 'line': line, 'chance': chance, 'marks': marks,
@@ -1428,7 +1428,7 @@ def _defense_card(ctx, r, team_id, opponent_code):
     _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b>'
          + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5'], body)
          + f'<small>Projection change from this: {", ".join(moves) or "none"}.<br>'
-         + ('The projection and picks go by the season column. L10 and L5 show recent form. ' if season
+         + ('The projection goes by the season column. An over also needs L10, L5 and his main shot zone not to be tough. ' if season
             else '*The full season would not load, so this column is the last 10. ')
          + 'Rank 1 is toughest, 30 softest.'
          + (f' ESPN exact positions were not available, so this covers all {role}.' if group in ('G', 'F') else '') + '</small>')
@@ -2044,6 +2044,26 @@ def _full_strength(ctx, r, parts):
     return [sum(g[k] for k in parts) for g in games if all(g['game']['id'] in played for played in needed)]
 
 
+def _over_defense(ctx, r, stat, parts):
+    """Last 10 and last 5 colors for this line, and the color of the zone where he scores most."""
+    group = model.position_key(ctx.get('ranks'), r['player'].get('exact') or r['player'].get('position'))
+    team_id = (r['player'].get('team') or {}).get('id')
+    opponent = next((t for t in ctx['tids'] if t != team_id), None)
+    recent = []
+    for label in ('L10', 'L5'):
+        found = (ctx.get('recent_ranks') or {}).get(label, {}).get(group, {}).get(opponent, {})
+        if stat in found:
+            recent.append((label, model.matchup(found[stat][1])))
+    zone = None
+    mine = (ctx.get('zone_points') or {}).get(r['player']['id'])
+    allowed = (ctx.get('zones') or {}).get(opponent, {})
+    if 'pts' in parts and mine and any(mine.values()):
+        main = max(mine, key=mine.get)
+        if main in allowed:
+            zone = (main, model.matchup(allowed[main][1]))
+    return recent, zone
+
+
 def _signals(ctx, r, stat, line=None):
     games = [g for g in r['base']['splits']['Season'] if minutes(g) > 0]
     usual = sum(map(minutes, games)) / len(games) if games else 0
@@ -2059,6 +2079,7 @@ def _signals(ctx, r, stat, line=None):
     faced = _defense_of(ctx, r).get('FGA')
     extra = picks.recent_minutes_mark(games, r['minutes'])
     extra += picks.key_teammate_mark(ctx.get('players') or [], ctx.get('hist') or {}, ctx.get('statuses') or {}, r, parts)
+    extra += picks.over_marks(*_over_defense(ctx, r, stat, parts))
     return picks.signals(_tiers(ctx, r, parts), r['minutes'], usual, games, 'pts' in parts,
                          r.get('no_over', False), met, form,
                          (faced[0], faced[1], model.matchup(faced[1])) if faced else None) + picks.risk_marks(games) + picks.bench_mark(r.get('blowout_boost')) + extra
