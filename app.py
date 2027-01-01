@@ -13,7 +13,7 @@ import slip
 from core import CT, parse_games, normalize_nba_game
 from data_edge import games_for_date, clear_provider_cache, ProviderError
 
-VERSION = "v88"
+VERSION = "v90"
 st._config.set_option("theme.base", "dark")
 st._config.set_option("theme.primaryColor", "#7c5cff")
 st._config.set_option("theme.backgroundColor", "#050b18")
@@ -107,7 +107,7 @@ def fetch_odds(key: str):
     return payload, datetime.now(CT), response.headers.get("x-requests-remaining")
 
 
-NAV = {"Today": "home", "Players": "groups", "Check list": "checklist", "Favorites": "star", "Matchups": "swords", "Injuries": "medical_services",
+NAV = {"Today": "home", "Players": "groups", "Check list": "checklist", "Best spots": "target", "Favorites": "star", "Matchups": "swords", "Injuries": "medical_services",
        "Scenarios": "tune", "Results": "monitoring", "Settings": "settings", "Slip checker": "receipt_long"}
 if st.session_state.get("edge_nav") not in NAV:
     st.session_state.edge_nav = "Today"

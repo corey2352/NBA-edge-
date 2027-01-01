@@ -9,7 +9,7 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v88"
+VERSION = "v90"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN", "FGA", "FGM", "3PA", "FTA", "STL", "BLK", "TO"]
 PART_STATS = ("PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "FGA", "FGM", "3PA", "FTA")
@@ -237,7 +237,7 @@ def court(zones, ranks, stat="PTS", shade=None):
         return (f'<rect x="{x - 33}" y="{y - 31}" width="66" height="62" rx="10" fill="#0b1426" opacity=".88"/>'
                 f'<text x="{x}" y="{y - 18}" font-size="10" fill="#8fa3c4">{title}</text>'
                 f'<text x="{x}" y="{y - 2}" font-size="14" font-weight="bold" fill="#fff">{made}</text>'
-                f'<text x="{x}" y="{y + 12}" font-size="10" fill="#cbd5e1">{z.get("Share of points", 0)}% of pts</text>'
+                f'<text x="{x}" y="{y + 12}" font-size="10" fill="#cbd5e1">{z.get("Share of makes", 0)}% of makes</text>'
                 f'<text x="{x}" y="{y + 25}" font-size="10" fill="#cbd5e1">{f"DEF #{rank}" if rank else "no rank"}</text>')
 
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 330" font-family="Arial" text-anchor="middle">'
@@ -296,11 +296,11 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
         else:
             st.caption("GREEN (rank 21-30): soft there, raises his points. YELLOW (11-20): neutral, no change. "
                        "RED (1-10): tough there, lowers them. Zones count by how much he scores from each one.")
-        st.caption(f"FG% and share of his field-goal points are from his last 10 games. DEF # is {opponent_code}'s rank, 1 is hardest.")
-        primary = max(zones, key=lambda z: z["Share of points"])["Zone"]
+        st.caption(f"FG% and share of his made shots are from this season. DEF # is {opponent_code}'s rank, 1 is hardest.")
+        primary = max(zones, key=lambda z: z["Share of makes"])["Zone"]
         if stat in ("PTS", "PRA", "PR", "PA"):
             zone_rank = defense.get(primary, (None, None))[1]
-        rows = "".join(f'<tr><td>{z["Zone"]}</td><td>{z["Attempts/game"]}</td><td>{z["FG%"]}%</td><td>{z["Share of points"]}%</td>'
+        rows = "".join(f'<tr><td>{z["Zone"]}</td><td>{z["Attempts/game"]}</td><td>{z["FG%"]}%</td><td>{z["Share of makes"]}%</td>'
                        f'<td><span style="background:{zone_color(defense.get(z["Zone"], (None, None))[1], z["Attempts/game"])};color:#06120a;border-radius:6px;padding:2px 8px">'
                        f'{defense.get(z["Zone"], (None, None))[1] or "N/A"}</span></td><td>{_allowed(defense, z["Zone"])}</td></tr>' for z in zones)
         st.markdown(f'<div class="nx"><table><tr><th>Zone</th><th>Shots</th><th>FG%</th><th>Share</th><th>Rank</th><th>Allows</th></tr>{rows}</table></div>',

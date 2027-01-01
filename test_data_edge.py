@@ -881,3 +881,39 @@ def test_check_list_line_has_what_is_needed_to_look_it_up():
          "position": "G", "stats": {"REB": 5.3}, "minutes": 32.0}
     x = edge_ui._check_entry(ctx, "Over", {"r": r, "stat": "REB", "line": 4.5, "chance": .59})
     assert edge_ui.check_line(x) == "Test Guard (PG, ORL vs DET) Over 4.5 REB | proj 5.3 | 59% | 32 min | DvP SZN #10 L10 #25 L5 —"
+
+
+def test_best_spots_marks_soft_and_tough_matchups():
+    import edge_ui
+    def table(rank_pts, rank_reb):
+        return {"PG": {2: {"PTS": (20, rank_pts), "REB": (3, rank_reb)}}}
+    def row(pid, team, code):
+        return {"player": {"id": pid, "first_name": "P", "last_name": str(pid), "exact": "PG", "team": {"id": team, "abbreviation": code}},
+                "position": "G", "status": "active", "minutes": 30, "starter": True}
+    ctx = {"tids": [1, 2], "rows": [row(7, 1, "ORL"), row(8, 2, "DET")], "ranks": table(28, 4),
+           "recent_ranks": {"L10": table(25, 6), "L5": table(22, 25)}, "zones": {2: {"At rim": (30, 27), "Paint": (10, 3)}},
+           "zone_points": {7: {"At rim": 20, "Paint": 2}}}
+    found = {x["stat"]: x for x in edge_ui.matchup_spots(ctx)}
+    assert found["PTS"]["kind"] == "good" and found["PTS"]["team"] == "ORL" and found["PTS"]["opponent"] == "DET"
+    assert found["REB"]["kind"] == ""  # tough for the season but soft over the last 5: neither
+    assert [(z["zone"], z["players"]) for z in edge_ui.zone_spots(ctx)] == [("At rim", ["P 7"])]
+
+
+def test_players_who_barely_played_are_left_out_of_the_defense_average():
+    import shots
+    def line(pts, mins):
+        return ("G", 99, {"PTS": pts, "REB": 1, "AST": 1, "MIN": mins})
+    data = {"a": ([], [line(20, 30.0), line(0, 3.0)])}
+    assert shots.position_ranks({1: ["a"]}, data)["G"][1]["PTS"][0] == 20
+    assert shots.position_ranks({1: ["a"]}, data, least=0)["G"][1]["PTS"][0] == 10
+
+
+def test_shot_chart_covers_every_game_and_shows_share_of_makes(monkeypatch):
+    import base64, player, shots
+    made = lambda zone, pts: (7, 1, zone, True, pts, "Drives")
+    monkeypatch.setattr(shots, "games", lambda ids: {i: [made("At rim", 2), made("At rim", 2), made("Above break 3", 3)] for i in ids})
+    zones = shots.player_zones(7, [{"game": {"id": str(n)}} for n in range(15)])
+    share = {z["Zone"]: z["Share of makes"] for z in zones}
+    assert share["At rim"] == 67 and share["Above break 3"] == 33 and zones[0]["Attempts/game"] == 2.0
+    svg = base64.b64decode(player.court(zones, {}).split("base64,")[1].split('"')[0]).decode()
+    assert "67% of makes" in svg

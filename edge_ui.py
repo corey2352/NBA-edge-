@@ -17,8 +17,8 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, pick_spot, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v88"
-NAV = ['Today', 'Players', 'Check list', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
+VERSION = "v90"
+NAV = ['Today', 'Players', 'Check list', 'Best spots', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
 
@@ -317,13 +317,14 @@ def _load(event, today, with_defense=True, finished=None):
     if finished:  # grading a past game: nothing from that game or later may feed the projection
         hist, actual, sat = model.before_game(hist, players, finished)
     ranks, drawn, zones, zone_points = None, {}, {}, {}
-    recent_ranks, window, season_ranks = {}, 'season', {}
+    recent_ranks, window, season_ranks, trial = {}, 'season', {}, {}
     try:
         with st.spinner('Loading what every team allows (about a minute the first time)'):
             table = shots.league(today.isoformat())
             ranks, drawn, zones = table['positions'], table.get('fta', {}), table.get('zones', {})
             recent_ranks, window = table.get('positions_recent', {}), table.get('window', 'season')
             season_ranks = table.get('positions_season', {})
+            trial = table.get('trial', {})
             margins = table.get('margins', {})
             for games in hist.values():  # mark how lopsided each past game was, for the minutes projection
                 for g in games:
@@ -346,7 +347,7 @@ def _load(event, today, with_defense=True, finished=None):
         game = {**game, **dict.fromkeys(odds_keys), **_pregame_odds().get(event['id'], {})}
     elif game.get('spread') is not None or game.get('total') is not None:
         _pregame_odds()[event['id']] = {k: game.get(k) for k in odds_keys}
-    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'previous': previous, 'recent_ranks': recent_ranks, 'season_ranks': season_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
+    return {'full_hist': full, 'actual': actual, 'sat': sat, 'event': event, 'game': game, 'tids': tids, 'players': players, 'hist': hist, 'previous': previous, 'recent_ranks': recent_ranks, 'trial': trial, 'season_ranks': season_ranks, 'window': window, 'ranks': ranks, 'pace': pace, 'fta': drawn, 'zones': zones, 'zone_points': zone_points, 'blend': model.tune(hist),
             'day': today, 'season': season}
 
 
@@ -519,6 +520,9 @@ def render(events, today, page):
     if page == 'Favorites':
         _html('<b style="font-size:1.1rem">★ Favorites for the day</b>')
         _favorites_list(events, today)
+        return
+    if page == 'Best spots':
+        _best_spots(events, today)
         return
     if page == 'Check list':
         _check_list(events, today)
@@ -972,6 +976,110 @@ def _side_finder(events, today, want):
                 _open(p['id'])
     st.caption('Green helps the over, red helps the under, yellow is neutral. Lines are the ones last loaded, so compare '
                'with your book before betting. Chances are estimates.')
+
+
+SPOT_STATS = {'PTS': 'points', 'REB': 'rebounds', 'AST': 'assists', '3PM': 'threes'}
+SPOTS_SHOWN = 5  # per list in one game
+
+
+def matchup_spots(ctx):
+    """Every position and stat in one game, for each offense: season, last 10 and last 5 ranks and who plays there.
+    'good' = no rank tough and they average soft; 'bad' = no rank soft and they average tough."""
+    codes = {(r['player'].get('team') or {}).get('id'): _abbr(r['player']) for r in ctx['rows']}
+    recent = ctx.get('recent_ranks') or {}
+    out = []
+    for team_id in ctx['tids']:
+        opponent = next(t for t in ctx['tids'] if t != team_id)
+        playing = [r for r in ctx['rows'] if (r['player'].get('team') or {}).get('id') == team_id
+                   and r['status'] not in OUT and r['minutes'] >= 20]
+        for spot in ('PG', 'SG', 'SF', 'PF', 'C'):
+            who = sorted((r for r in playing if _position(r) == spot), key=lambda r: (not r.get('starter'), -r['minutes']))
+            if not who:
+                continue
+            for stat in SPOT_STATS:
+                ranks = []
+                for table in (ctx.get('ranks'), recent.get('L10'), recent.get('L5')):
+                    found = (table or {}).get(spot, {}).get(opponent, {}).get(stat)
+                    ranks.append(found[1] if found else None)
+                if ranks[0] is None:
+                    continue
+                known = [x for x in ranks if x is not None]
+                average = sum(known) / len(known)
+                colors = [model.matchup(x) for x in known]
+                kind = ('good' if min(colors) >= 0 and model.matchup(round(average)) > 0 else
+                        'bad' if max(colors) <= 0 and model.matchup(round(average)) < 0 else '')
+                out.append({'kind': kind, 'average': average, 'ranks': ranks, 'spot': spot, 'stat': stat,
+                            'team': codes.get(team_id, ''), 'opponent': codes.get(opponent, ''),
+                            'players': [(_name(r['player']), bool(r.get('starter'))) for r in who]})
+    return out
+
+
+def zone_spots(ctx):
+    """Zones where a defense is soft, and the players on the other team who score most there."""
+    codes = {(r['player'].get('team') or {}).get('id'): _abbr(r['player']) for r in ctx['rows']}
+    out = []
+    for team_id in ctx['tids']:
+        opponent = next(t for t in ctx['tids'] if t != team_id)
+        for zone, (_, rank) in ((ctx.get('zones') or {}).get(opponent) or {}).items():
+            if zone not in shots.ZONES or model.matchup(rank) <= 0:
+                continue
+            who = []
+            for r in ctx['rows']:
+                mine = (ctx.get('zone_points') or {}).get(r['player']['id'])
+                if ((r['player'].get('team') or {}).get('id') == team_id and r['status'] not in OUT and r['minutes'] >= 20
+                        and mine and any(mine.values()) and max(mine, key=mine.get) == zone):
+                    who.append(_name(r['player']))
+            if who:
+                out.append({'zone': zone, 'rank': rank, 'team': codes.get(team_id, ''),
+                            'opponent': codes.get(opponent, ''), 'players': who})
+    return sorted(out, key=lambda z: -z['rank'])
+
+
+def _spot_row(x):
+    color = GREEN if x['kind'] == 'good' else RED
+    names = ', '.join(f'<b>{_safe(n)}</b>' if starter else _safe(n) for n, starter in x['players'])
+    ranks = ' · '.join(f'{label} #{rank}' for label, rank in zip(('SZN', 'L10', 'L5'), x['ranks']) if rank is not None)
+    return (f'<div style="padding:6px 0;border-bottom:1px solid #1b2a47"><b style="color:{color}">'
+            f'{_safe(x["team"])} {x["spot"]} {SPOT_STATS[x["stat"]]}</b> <small>vs {_safe(x["opponent"])}</small><br>'
+            f'{names}<br><small>{ranks}</small></div>')
+
+
+def _best_spots(events, today):
+    """Which game is good for what, so players can be researched by hand. Uses no odds credits."""
+    _box('<b style="font-size:1.1rem">Best spots</b><br><small>Where each defense is softest and toughest by position and '
+         'shooting zone. #1 is toughest, #30 softest. <b>Bold</b> names are projected starters. Games with the most '
+         'soft spots come first.</small>')
+    games, failed = [], []
+    bar = st.progress(0.0, 'Checking every game') if events else None
+    for n, e in enumerate(events, 1):
+        game = f"{e.get('away_team_abbreviation')} at {e.get('home_team_abbreviation')}"
+        try:
+            ctx, _ = _prepare(e, today)
+            games.append((game, ctx['game'], matchup_spots(ctx), zone_spots(ctx)))
+        except Exception as exc:
+            failed.append(f'{game} ({type(exc).__name__})')
+        bar.progress(n / len(events), 'Checking every game')
+    if bar:
+        bar.empty()
+    games.sort(key=lambda g: -sum(x['kind'] == 'good' for x in g[2]))
+    for game, info, found, zones in games:
+        good = sorted((x for x in found if x['kind'] == 'good'), key=lambda x: -x['average'])
+        bad = sorted((x for x in found if x['kind'] == 'bad'), key=lambda x: x['average'])
+        spread, total = info.get('spread'), info.get('total')
+        head = f'<b style="font-size:1.05rem">{_safe(game)}</b> <small>· {len(good)} good · {len(bad)} tough'
+        head += (f' · Spread {abs(spread):g}' if spread is not None else '') + (f' · Total {total:g}' if total is not None else '')
+        with st.container():
+            _html(f'<div style="margin-top:10px">{head}</small></div>')
+            for label, part in ((f'✅ Good for overs ({len(good)})', good), (f'⛔ Tough, look at unders ({len(bad)})', bad)):
+                with st.expander(label):
+                    _html(''.join(map(_spot_row, part[:SPOTS_SHOWN])) or '<small>None in this game.</small>')
+            with st.expander(f'🎯 Soft shooting zones ({len(zones)})'):
+                _html(''.join(f'<div style="padding:6px 0;border-bottom:1px solid #1b2a47"><b style="color:{GREEN}">'
+                              f'{_safe(z["zone"])} #{z["rank"]}</b> <small>{_safe(z["team"])} vs {_safe(z["opponent"])}</small><br>'
+                              f'{_safe(", ".join(z["players"]))}</div>' for z in zones)
+                      or '<small>No player’s main zone is soft in this game.</small>')
+    if failed:
+        st.caption(f"Could not load: {', '.join(failed)}.")
 
 
 def _check_entry(ctx, side, b):
@@ -1506,6 +1614,24 @@ def _defense_card(ctx, r, team_id, opponent_code):
          + (f' ESPN exact positions were not available, so this covers all {role}.' if group in ('G', 'F') else '') + '</small>')
 
 
+def _cutoff_card(ctx, r):
+    """The same defense with other minimum-minute cut-offs, to find the one PickFinder uses."""
+    group = model.position_key(ctx.get('ranks'), r['player'].get('exact') or r['player'].get('position'))
+    team_id = (r['player'].get('team') or {}).get('id')
+    opponent = next((t for t in ctx['tids'] if t != team_id), None)
+    body = []
+    for least, table in (ctx.get('trial') or {}).items():
+        found = table.get(group, {}).get(opponent, {})
+        if found:
+            cells = [f'{found[s][0]:.1f} #{found[s][1]}' if s in found else '—' for s in ('PTS', 'REB', 'AST', '3PM')]
+            body.append([f'{least}+ min' + (' (in use)' if least == shots.MIN_PLAYED else ''), *cells])
+    if not body:
+        return
+    with st.expander('Match PickFinder: which players count'):
+        _html(_table(['Counted', 'PTS', 'REB', 'AST', '3PM'], body)
+              + '<small>Average per opposing player and season rank. Find the row closest to PickFinder.</small>')
+
+
 def _chance_box(ctx, r, stat, line, book):
     """Over and under chance for whatever line is in the box, next to the book's line when there is one."""
     if r['status'] in OUT:
@@ -1641,6 +1767,7 @@ def _player_detail(ctx, r):
          f'<small>vs {opponent_code}{" • " + start.strftime("%I:%M %p CT") if start else ""}</small></div></div>')
     team_id = (p.get('team') or {}).get('id')
     _defense_card(ctx, r, team_id, opponent_code)
+    _cutoff_card(ctx, r)
     confirmed, five = ctx['lineups'][team_id]
     role = ('Confirmed starter' if confirmed else 'Projected starter') if pid in five else 'Bench'
     health = 'No injury listed' if status == 'active' else status.title()

@@ -80,6 +80,9 @@ def parse_players(payload):
                     line = {k: float(stats[k]) for k in ("PTS", "REB", "AST")}
                 except (KeyError, ValueError):
                     continue
+                played = str(stats.get("MIN", ""))
+                if played.isdigit():
+                    line["MIN"] = float(played)
                 made = str(stats.get("3PT", "")).split("-")[0]
                 if made.isdigit():
                     line["3PM"] = float(made)
@@ -117,17 +120,17 @@ def games(ids):
 
 
 def player_zones(player_id, logs):
-    """His zones over the last 10 games."""
-    recent = games([g["game"]["id"] for g in logs[:10]])
+    """His zones over the games given."""
+    recent = games([g["game"]["id"] for g in logs])
     mine = [s for shots in recent.values() for s in shots if s[0] == player_id]
-    total = sum(s[4] for s in mine if s[3] and s[2] in ZONES)
+    total = sum(1 for s in mine if s[3] and s[2] in ZONES)
     out = []
     for name in ZONES:
         here = [s for s in mine if s[2] == name]
         made = [s for s in here if s[3]]
         out.append({"Zone": name, "Attempts/game": round(len(here) / max(1, len(recent)), 1),
                     "FG%": round(100 * len(made) / len(here)) if here else 0,
-                    "Share of points": round(100 * sum(s[4] for s in made) / total) if total else 0})
+                    "Share of makes": round(100 * len(made) / total) if total else 0})
     return out
 
 
@@ -193,7 +196,11 @@ def _ranked(allowed, keys):
     return out
 
 
-def position_ranks(recent, data, last=None, spots=None):
+MIN_PLAYED = 10  # a first estimate of PickFinder's cut-off; the defense card shows the others to compare
+TRIAL = (0, 5, 10, 15, 20)
+
+
+def position_ranks(recent, data, last=None, spots=None, least=MIN_PLAYED):
     """{G/F/C, plus PG/SG/SF/PF/C where exact positions are known: {team: {stat: (allowed per player game, rank)}}}.
     Averaged per opposing player who appeared, the way PickFinder shows it. Combos like PRA are ranked on their own total,
     so one tough part (say rebounds) does not turn a soft-scoring matchup red."""
@@ -212,7 +219,8 @@ def position_ranks(recent, data, last=None, spots=None):
         if not used:
             continue
         for group, fits in groups:
-            rows = [line for i in used for g, other, line in data[i][1] if fits(g, line) and other != team]
+            rows = [line for i in used for g, other, line in data[i][1]
+                    if fits(g, line) and other != team and line.get("MIN", least) >= least]
             if rows:
                 allowed = {k: sum(r[k] for r in rows) / len(rows) for k in ("PTS", "REB", "AST")}
                 for combo, keys in STATS.items():
@@ -248,7 +256,7 @@ def _load_games(day, days_back):
 @st.cache_data(ttl=21600, show_spinner=False)
 def league(day: str):
     """What every team has allowed: by position over the season (plus last 10 and last 5),
-    by zone and shot type over the last 10."""
+    by zone and shot type over the season too."""
     today = date.fromisoformat(day)
     opening = date(today.year if today.month >= 10 else today.year - 1, 10, 15)
     window = "season"
@@ -261,10 +269,11 @@ def league(day: str):
     spots = d.depth_positions(tuple(sorted(d.TEAM_BY_ID)))
     zones, fta = {}, {}
     for team, ids in recent.items():
-        used = [i for i in ids if data.get(i)][:10]
+        every = [i for i in ids if data.get(i)]
+        used = every[:10]
         if not used:
             continue
-        zones[team] = {z: sum(s[4] for i in used for s in data[i][0] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(used)
+        zones[team] = {z: sum(s[4] for i in every for s in data[i][0] if s[1] != team and z in (s[2], s[5]) and s[3]) / len(every)
                        for z in (*ZONES, *HOW)}
         fta[team] = sum(1 for i in used for s in data[i][0] if s[1] == team and s[2] == "FT") / len(used)
     l10, l5 = position_ranks(recent, data, 10, spots), position_ranks(recent, data, 5, spots)
@@ -272,6 +281,7 @@ def league(day: str):
             "positions": position_ranks(recent, data, None if window == "season" else 10, spots),
             "positions_season": position_ranks(recent, data, None if window == "season" else 10, spots),
             "positions_recent": {"L10": l10, "L5": l5},
+            "trial": {m: position_ranks(recent, data, None if window == "season" else 10, spots, m) for m in TRIAL},
             "window": window, "margins": margins, "fta": fta, "games": len(wanted)}
 
 
