@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v81"
+VERSION = "v82"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -2200,6 +2200,20 @@ def _day_score(listed):
     return rows
 
 
+def _pick_chance(r):
+    """The chance shown before the game for the side that was picked. Saved records hold the over chance."""
+    return r['chance'] if r['pick'] == 'Over' else 1 - r['chance']
+
+
+def _filtered(listed, show, outcome):
+    """The picks matching both Results filters, highest chance first."""
+    if show != 'All':
+        listed = [r for r in listed if bool(r.get('best')) == (show == '⭐ Best picks')]
+    if outcome != 'All':
+        listed = [r for r in listed if r.get('result') == {'Winners': 'Hit', 'Losers': 'Miss'}[outcome]]
+    return sorted(listed, key=_pick_chance, reverse=True)
+
+
 def _record_section(day):
     picks.load()
     _store_box()
@@ -2210,7 +2224,7 @@ def _record_section(day):
         st.error(f'Saved picks could not be graded yet. {exc}')
     _html('<b>Best Picks</b>')
     listed = sorted((r for r in records.values() if r['date'] == day.isoformat() and r['pick'] != 'No pick'),
-                    key=lambda r: -abs(r['chance'] - .5))
+                    key=_pick_chance, reverse=True)
     if listed:
         _box('<b>This date</b>' + _table(['', 'Hit-Miss', 'Rate', 'Waiting'], _day_score(listed)))
 
@@ -2222,20 +2236,27 @@ def _record_section(day):
             got = '—' if r.get('actual') is None else f'{r["actual"]:g}'
             why = picks.miss_reason(r)  # also corrects the note on nights graded earlier
             note = f'<br><small>{_safe(why)}</small>' if why else ''
-            body.append([f'{_safe(r["name"])}<br><small>{_safe(r["game"])}</small>', f'{r["pick"]} {r["line"]:g} <small>{r["stat"]}</small>',
+            body.append([f'{_safe(r["name"])}<br><small>{_safe(r["game"])}</small>',
+                         f'{"⭐ " if r.get("best") else ""}{r["pick"]} {r["line"]:g} <small>{r["stat"]}</small>'
+                         f'<br><small>{100 * _pick_chance(r):.0f}% before game</small>',
                          f'<b style="color:{color}">{got}</b>', f'<b style="color:{color}">{found}</b>{note}'])
         _box(_table(['Player', 'Pick', 'Got', 'Result'], body))
-    best = [r for r in listed if r.get('best')]
-    if best:
-        table(best)
+    if not listed:
+        _box('No picks were saved for this date. Find them BEFORE tip-off; past lines cannot be loaded afterwards.')
     else:
-        _box('No best picks were saved for this date. Find them BEFORE tip-off; past lines cannot be loaded afterwards.'
-             if not listed else 'No line passed every check on this date.')
-    others = [r for r in listed if not r.get('best')]
-    if others:
-        hits, misses = picks.tally(others)
-        with st.expander(f'Other leans ({len(others)}) · {hits}-{misses}'):
-            table(others)
+        show = st.segmented_control('Show', ['⭐ Best picks', 'Other leans', 'All'], default='⭐ Best picks',
+                                    key='edge_results_show') or '⭐ Best picks'
+        outcome = st.segmented_control('Result', ['All', 'Winners', 'Losers'], default='All', key='edge_results_outcome') or 'All'
+        shown = _filtered(listed, show, outcome)
+        averages = [f'{label} averaged {100 * sum(map(_pick_chance, group)) / len(group):.0f}% ({len(group)})'
+                    for label, group in (('Winners', [r for r in shown if r.get('result') == 'Hit']),
+                                         ('Losers', [r for r in shown if r.get('result') == 'Miss'])) if group]
+        if averages:
+            st.caption('Chance shown before the game: ' + ' · '.join(averages))
+        if shown:
+            table(shown)
+        else:
+            _box('Nothing matches that filter on this date.')
     overall = _record_table(list(records.values()))
     if overall:
         _box('<b>Your record, all dates</b>' + _table(['', 'Hit-Miss', 'Rate'], overall))

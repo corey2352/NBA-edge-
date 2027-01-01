@@ -826,3 +826,14 @@ def test_no_under_when_he_has_played_more_lately():
     games = [{"min": "28"}] * 5 + [{"min": "18"}] * 10
     assert "lately" in picks.veto("Under", [("Defense", -1, "Tough")] + picks.recent_minutes_mark(games, 22))
     assert picks.recent_minutes_mark(games, 27) == []
+
+
+def test_results_filter_and_pregame_chance():
+    import edge_ui
+    rows = [{"pick": "Over", "chance": .7, "best": True, "result": "Hit"},
+            {"pick": "Under", "chance": .2, "best": False, "result": "Miss"},
+            {"pick": "Under", "chance": .4, "best": True}]
+    assert edge_ui._pick_chance(rows[1]) == .8
+    assert edge_ui._filtered(rows, "All", "All") == [rows[1], rows[0], rows[2]]
+    assert edge_ui._filtered(rows, "⭐ Best picks", "Winners") == [rows[0]]
+    assert edge_ui._filtered(rows, "Other leans", "Losers") == [rows[1]]
