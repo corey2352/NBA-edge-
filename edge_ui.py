@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v82"
+VERSION = "v83"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -2008,6 +2008,8 @@ def _save_picks(ctx, rows, stats):
             record['out_minutes'] = round(r.get('out_minutes') or 0.0, 1)
             record['warned'] = _warned(r, record['pick'])
             record.update(_minute_facts(ctx, r))
+            # every green (1), red (-1) and yellow (0) mark, to check later which mixes win. Changes no pick.
+            record['marks'] = [[label, value] for label, value, _ in marks]
             if record['warned'] and record.get('why_pick'):
                 record['why_pick'] += ' · ⚠️ Blowout risk'
     records = picks.merge(picks.load(), new)
