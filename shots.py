@@ -194,7 +194,8 @@ def _ranked(allowed, keys):
 
 
 def position_ranks(recent, data, last=None, spots=None):
-    """{G/F/C, plus PG/SG/SF/PF/C where exact positions are known: {team: {stat: (allowed per game, rank)}}}. Combos like PRA are ranked on their own total,
+    """{G/F/C, plus PG/SG/SF/PF/C where exact positions are known: {team: {stat: (allowed per player game, rank)}}}.
+    Averaged per opposing player who appeared, the way PickFinder shows it. Combos like PRA are ranked on their own total,
     so one tough part (say rebounds) does not turn a soft-scoring matchup red."""
     positions = {}
     spots = spots or {}
@@ -213,12 +214,12 @@ def position_ranks(recent, data, last=None, spots=None):
         for group, fits in groups:
             rows = [line for i in used for g, other, line in data[i][1] if fits(g, line) and other != team]
             if rows:
-                allowed = {k: sum(r[k] for r in rows) / len(used) for k in ("PTS", "REB", "AST")}
+                allowed = {k: sum(r[k] for r in rows) / len(rows) for k in ("PTS", "REB", "AST")}
                 for combo, keys in STATS.items():
                     allowed[combo] = sum(allowed[k.upper()] for k in keys)
                 for extra in ("3PM", "FGA"):
                     if all(extra in r for r in rows):
-                        allowed[extra] = sum(r[extra] for r in rows) / len(used)
+                        allowed[extra] = sum(r[extra] for r in rows) / len(rows)
                 positions.setdefault(group, {})[team] = allowed
     return {group: _ranked(teams, tuple(k for k in next(iter(teams.values())) if all(k in t for t in teams.values())))
             for group, teams in positions.items()}

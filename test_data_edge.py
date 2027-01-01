@@ -514,7 +514,7 @@ def test_defense_splits_by_exact_position_only_when_nearly_everyone_has_one():
         return ("F", 99, {"PTS": pts, "REB": 1, "AST": 1, "id": who, "spot": None})
     recent, data = {1: ["a"]}, {"a": ([], [line(7, 20), line(8, 10)])}
     ranks = shots.position_ranks(recent, data, spots={7: {"SF": 1}, 8: {"PF": 1}})
-    assert ranks["SF"][1]["PTS"][0] == 20 and ranks["PF"][1]["PTS"][0] == 10 and ranks["F"][1]["PTS"][0] == 30
+    assert ranks["SF"][1]["PTS"][0] == 20 and ranks["PF"][1]["PTS"][0] == 10 and ranks["F"][1]["PTS"][0] == 15
     assert "SF" not in shots.position_ranks(recent, data, spots={7: {"SF": 1}})
     assert model.position_key(ranks, "SF") == "SF" and model.position_key({}, "SF") == "F"
 
@@ -637,7 +637,7 @@ def test_defense_counts_shots_allowed_to_a_position():
     data = {"a": ([], [("F", 99, {"PTS": 1, "REB": 1, "AST": 1, "FGA": 20})])}
     assert shots.position_ranks({1: ["a"]}, data)["F"][1]["FGA"][0] == 20
     marks = picks.signals([0], 30, 30, [{"fga": 10, "fgm": 5}], True, False, allowed=(19.0, 27, 1))
-    assert ("Shots allowed", 1, "19.0 a game to his position (#27)") in marks
+    assert ("Shots allowed", 1, "19.0 per player at his position (#27)") in marks
 
 
 def test_foul_and_turnover_risk_block_overs_only():

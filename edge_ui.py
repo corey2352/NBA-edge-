@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, pick_spot, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v87"
+VERSION = "v88"
 NAV = ['Today', 'Players', 'Check list', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -1495,7 +1495,7 @@ def _defense_card(ctx, r, team_id, opponent_code):
         allowed, rank = found[stat]
         label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
         later = [recent.get(n, {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1] for n in ('L10', 'L5')]
-        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g</small>', f'<b style="color:{color}">{label} #{rank}</b>', *map(place, later)])
+        body.append([f'<b>{stat}</b><br><small>{allowed:.1f} per player</small>', f'<b style="color:{color}">{label} #{rank}</b>', *map(place, later)])
     moves = [f'{s} {100 * (v - 1):+.1f}%' for s, v in (r.get('defense_factors') or {}).items() if s in MAIN[:3] and abs(v - 1) >= .0005]
     _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b>'
          + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5'], body)
@@ -1515,7 +1515,7 @@ def _chance_box(ctx, r, stat, line, book):
         allowed, rank = found[stat]
         label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
         _box(f'Defense vs <b>{stat}</b> lines: <b style="color:{color}">{label} · #{rank}</b> '
-             f'<small>(allows {allowed:.1f} to {model.ROLES[model.position_key(ctx.get("ranks"), r["player"].get("exact") or r["player"].get("position"))]})</small>', f'border-color:{color}')
+             f'<small>(allows {allowed:.1f} per player to {model.ROLES[model.position_key(ctx.get("ranks"), r["player"].get("exact") or r["player"].get("position"))]})</small>', f'border-color:{color}')
     projected = player.projection(r, stat)
     history = [player.value(g, stat) for g in r['base']['splits']['Season'] if minutes(g) > 0]
     odds = model.over_chance(history, projected, line)
@@ -1789,7 +1789,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
         for group, label in ((g, model.ROLES[g].title()) for g in spots):
             for stat, (allowed, rank) in ranks.get(group, {}).get(opponent, {}).items():
                 grade = ('🔴 Tough', '🟡 Neutral', '🟢 Weak')[model.matchup(rank) + 1]
-                table.append({'Vs': label, 'Stat': stat, 'Allowed/game': round(allowed, 1), 'Rank': rank, 'Grade': grade})
+                table.append({'Vs': label, 'Stat': stat, 'Per player': round(allowed, 1), 'Rank': rank, 'Grade': grade})
         if table:
             st.dataframe(table, hide_index=True, width="stretch")
         else:

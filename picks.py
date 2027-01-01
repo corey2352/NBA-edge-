@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v87"
+VERSION = "v88"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -329,7 +329,7 @@ def signals(tiers, minutes, season_minutes, games, scoring, blowout_starter, met
                     f"{recent:.1f} a game last 5 vs {season:.1f} season"))
     if allowed is not None and scoring:
         per_game, rank, way = allowed
-        out.append(("Shots allowed", way, f"{per_game:.1f} a game to his position (#{rank})"))
+        out.append(("Shots allowed", way, f"{per_game:.1f} per player at his position (#{rank})"))
     if form is not None and form[1]:
         recent, season = form
         out.append(("Form", 1 if recent >= 1.1 * season else -1 if recent <= .9 * season else 0,

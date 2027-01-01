@@ -9,7 +9,7 @@ import shots
 from core import STATS, minutes
 from data_edge import ProviderError, logs
 
-VERSION = "v87"
+VERSION = "v88"
 SOURCES = {"Sportsbooks": None, "PrizePicks": "prizepicks", "Underdog": "underdog"}
 CHOICES = ["PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "MIN", "FGA", "FGM", "3PA", "FTA", "STL", "BLK", "TO"]
 PART_STATS = ("PTS", "REB", "AST", "PRA", "PR", "PA", "RA", "3PM", "FGA", "FGM", "3PA", "FTA")
@@ -275,7 +275,7 @@ def shot_chart(r, day, opponent, opponent_code, stat, line):
         tiles = "".join(f'<div class="tile"><small>{k} allowed</small><br><b style="font-size:1.25rem">{v:.1f}</b><br>'
                         f'<span style="background:{zone_color(rank, 1)};color:#06120a;border-radius:6px;padding:1px 8px">#{rank}</span></div>'
                         for k, (v, rank) in found.items() if k in ("PRA", "PTS", "REB", "AST"))
-        st.markdown(f"**What {opponent_code} allows to {role}** (per game, {'this season' if table.get('window', 'season') == 'season' else 'last 10'})")
+        st.markdown(f"**What {opponent_code} allows to {role}** (per player, {'this season' if table.get('window', 'season') == 'season' else 'last 10'})")
         st.markdown(f'<div class="g4">{tiles}</div>', unsafe_allow_html=True)
     zone_rank = None
     if zones and any(z["Attempts/game"] for z in zones):
