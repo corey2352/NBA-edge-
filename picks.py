@@ -10,7 +10,7 @@ import requests
 
 from core import minutes
 
-VERSION = "v79"
+VERSION = "v81"
 PATH = Path(__file__).with_name("picks.json")
 OVER_AT, UNDER_AT = .58, .42
 LEARN_AFTER = 30  # graded players needed before a correction is used
@@ -239,6 +239,19 @@ def result(pick, line, actual):
     if actual == line:
         return "Push"
     return "Hit" if (actual > line) == (pick == "Over") else "Miss"
+
+
+def miss_reason(r):
+    """The note under a miss. A missed under says "More minutes" only when the extra time is enough to
+    explain it: at his projected pace over the minutes he played, he would have passed the line."""
+    why = r.get('why') or ''
+    if r.get('pick') != 'Under' or r.get('result') != 'Miss':
+        return why
+    played, expected, projection = r.get('minutes'), r.get('projected_minutes'), r.get('projection')
+    if played is None or not expected or projection is None:
+        return why
+    longer = played >= expected + 3 and projection * played / expected > r['line']
+    return 'More minutes' if longer else 'Big night'
 
 
 def tally(records):

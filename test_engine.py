@@ -11,7 +11,7 @@ def test_scenarios_and_combos():
     logs={i:history for i in range(10)}
     out=project_team(players,logs,{0:'out'})
     assert out[0]['minutes']==0
-    assert abs(sum(r['minutes'] for r in out)-(270-9*1.5))<1e-6  # nobody loses more than 1.5, so this can pass 240
+    assert abs(sum(r['minutes'] for r in out)-240)<1e-6
     r=out[1]
     assert abs(r['stats']['PRA']-sum(r['stats'][s] for s in ('PTS','REB','AST')))<1e-6
     assert r['scenarios']['cold']['REB']==r['stats']['REB']

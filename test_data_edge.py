@@ -640,26 +640,6 @@ def test_defense_counts_shots_allowed_to_a_position():
     assert ("Shots allowed", 1, "19.0 a game to his position (#27)") in marks
 
 
-def test_blowout_minutes_follow_the_players_own_habit():
-    import model
-    from engine import baseline
-    def game(i, mins, margin):
-        return {"min": str(mins), "pts": mins, "reb": 5, "ast": 5, "fga": 10, "fgm": 5, "margin": margin, "game": {"date": f"d{i}"}}
-    def logs(wide):
-        return [game(i, wide, 30) for i in range(4)] + [game(i, 34, 6) for i in range(4, 16)]
-    sits, stays, unknown = baseline(logs(24)), baseline(logs(34)), baseline([game(i, 34, 6) for i in range(12)])
-    assert sits["minutes"] == 34 and sits["blowouts_skipped"] == 4
-    assert sits["blowout_loss"] == 10 and stays["blowout_loss"] == 0 and unknown["blowout_loss"] is None
-    def row(base):
-        return {"starter": True, "minutes": 34, "base": base, "stats": {"PTS": 20.0}, "scenarios": {}}
-    a, b, c = model.apply_blowout_risk([row(sits), row(stays), row(unknown)], -10.5)
-    assert a["blowout_trim"] == 1.5 and b["blowout_trim"] == 0 and c["blowout_trim"] == 1.5  # not a major mismatch
-    big = model.apply_blowout_risk([row(sits)], -16)[0]
-    assert 3 < big["blowout_trim"] <= 4
-    assert a["blowout"] and not a["no_over"] and big["no_over"]  # only a major mismatch rules out starter overs
-    assert baseline([game(i, 22, 30) for i in range(8)])["minutes"] == 22  # nothing else to go on
-
-
 def test_foul_and_turnover_risk_block_overs_only():
     import picks
     def game(mins, pf, tov):
@@ -685,7 +665,7 @@ def test_no_unders_when_minutes_are_going_up():
     def row(starter):
         return {"starter": starter, "minutes": 28 if starter else 18, "stats": {"PTS": 10.0}, "scenarios": {}}
     rows = model.apply_blowout_risk([row(True), row(False)], -10.5)
-    assert rows[0]["blowout_trim"] == 1.5 and rows[0]["blowout_boost"] == 0 and rows[1]["blowout_boost"] > 0
+    assert abs(rows[0]["blowout_trim"] - 1.575) < 1e-9 and rows[0]["blowout_boost"] == 0 and rows[1]["blowout_boost"] > 0
 
 
 def test_missing_opposing_rebounder_blocks_rebound_unders():
@@ -713,35 +693,6 @@ def test_no_star_under_when_a_top_teammate_is_out_or_the_book_is_far_away():
     cold = [20, 22, 24, 21, 25, 23, 22, 26, 20, 24, 23, 21]
     under = lambda projection: picks.research(33.5, projection, .26, cold, 31, "active", [-1, -1, -1], False)
     assert under(30.0) and under(22.0) is None
-
-
-def test_bench_minutes_are_not_squeezed_hard_and_no_under_when_he_plays_more_lately():
-    import engine, picks
-    usual = [36, 35, 34, 33, 32, 28, 26, 24, 22]  # adds to 270
-    out = engine.rotation_minutes(dict(enumerate(usual)), 0, {})
-    assert all(0 <= usual[i] - out[i] <= engine.MOST_TAKEN + 1e-9 for i in out)
-    games = [{"min": "28"}] * 5 + [{"min": "18"}] * 10
-    marks = [("Defense", -1, "Tough")]
-    assert "lately" in picks.veto("Under", marks + picks.recent_minutes_mark(games, 22))
-    assert picks.recent_minutes_mark(games, 27) == []
-
-
-def test_minutes_and_scoring_rise_when_stars_sit():
-    import model
-    def game(i, mins, pts):
-        return {"game": {"id": i, "date": f"{100 - i:03d}"}, "min": str(mins), "pts": pts, "reb": 5, "ast": 5,
-                "fga": 10, "fgm": 5, "fg3a": 0, "fg3m": 0, "fta": 0, "ftm": 0, "tov": 0, "team": {"id": 1}}
-    # player 1 played more and scored more whenever 2 or 3 sat; 2 and 3 never missed the same game
-    me = [game(i, 39, 33) if i < 10 else game(i, 33, 20) for i in range(30)]
-    logs = {1: me, 2: [game(i, 34, 25) for i in range(30) if i >= 5], 3: [game(i, 32, 22) for i in range(30) if not 5 <= i < 10]}
-    def row():
-        stats = {"PTS": 22.0, "REB": 5.0, "AST": 5.0}
-        return {"player": {"id": 1}, "minutes": 34.0, "base": {"minutes": 34.0}, "stats": dict(stats),
-                "scenarios": {"normal": dict(stats)}, "adjustments": {s: {"injury_proxy": 0.0} for s in stats}}
-    both = model.teammate_out([row()], logs, [1, 2, 3], [2, 3])[0]
-    assert 35.5 < both["minutes"] <= 42 and both["stats"]["PTS"] > 25
-    assert model.teammate_out([row()], logs, [1, 2, 3], [])[0]["minutes"] == 34
-    assert len(both["out_rates"]) == 2 and all(f["without_rate"]["pts"] > f["with_rate"]["pts"] for _, f in both["out_rates"])
 
 
 def test_a_lean_that_is_not_a_pick_says_why():
@@ -811,13 +762,6 @@ def test_no_under_star_when_a_key_teammate_sits():
     assert not picks.veto("Over", [("Defense", 1, "")] + mark(row(7)))
 
 
-def test_defense_goes_by_recent_games_not_the_season():
-    import shots, model
-    table = lambda a, b: {"SG": {"x": {"AST": (a, 1)}, "y": {"AST": (b, 2)}}}
-    out = shots.recent_allowed(table(3.0, 4.0), table(6.0, 4.0))
-    assert out["SG"]["x"]["AST"] == (4.5, 2) and out["SG"]["y"]["AST"] == (4.0, 1)
-
-
 def test_graded_numbers_come_from_the_pregame_record():
     import edge_ui
     mine = {"MIN": 36, "PTS": 20, "REB": 5, "AST": 6, "PRA": 31}
@@ -865,3 +809,20 @@ def test_kalshi_big_payout_needs_low_price_and_projection_past_the_number():
     assert edge_ui.kalshi_big(history, 20.0, offers, "Yes", 2) is None
     assert edge_ui.kalshi_big(history, 22.0, offers, "No", 2)["need"] == 25
     assert edge_ui.kalshi_big(history, 22.0, offers, "Yes", 3) is None
+
+
+def test_more_minutes_is_said_only_when_it_explains_the_miss():
+    import picks
+    castle = {"pick": "Under", "result": "Miss", "line": 7.5, "projection": 6.33, "projected_minutes": 31.5,
+              "minutes": 35, "why": "More minutes"}
+    assert picks.miss_reason(castle) == "Big night"
+    assert picks.miss_reason({**castle, "minutes": 40}) == "More minutes"
+    assert picks.miss_reason({**castle, "pick": "Over", "why": "Blowout"}) == "Blowout"
+    assert picks.miss_reason({**castle, "result": "Hit", "why": ""}) == ""
+
+
+def test_no_under_when_he_has_played_more_lately():
+    import picks
+    games = [{"min": "28"}] * 5 + [{"min": "18"}] * 10
+    assert "lately" in picks.veto("Under", [("Defense", -1, "Tough")] + picks.recent_minutes_mark(games, 22))
+    assert picks.recent_minutes_mark(games, 27) == []

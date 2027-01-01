@@ -2,7 +2,7 @@
 from math import erf
 from datetime import date
 from statistics import mean, pstdev
-from core import STATS, minutes, name_key, blowout_chance
+from core import STATS, minutes, name_key
 from engine import baseline
 
 MAIN = ("pts", "reb", "ast")
@@ -247,25 +247,11 @@ def teammate_out(rows, logs, team_ids, out):
         def share(ids):
             return sum(g in theirs for g in ids) / len(ids)
         unseen = .4 * share(mine) + .3 * share(mine[:20]) + .2 * share(mine[:10]) + .1 * share(mine[:5]) if mine else 1.0
-        def blend(effects):
-            """Small samples are pulled toward "no change". When the absent players never sat together,
-            two absences are worth at least as much as the bigger one."""
-            shrunk = [games / (games + 4) * value for games, value in effects]
-            return max(shrunk) if max(shrunk) > 0 else mean(shrunk)
-
-        # his minutes in the games they missed: take that if it is more than the shared-out estimate (never add both)
-        extra = blend([(f["games"], f["without"]["MIN"] - f["with"]["MIN"]) for f in found_list]) * unseen
-        usual = (r.get("base") or {}).get("minutes") or r["minutes"]
-        target = min(usual + min(8.0, extra), 42.0)
-        if target > r["minutes"]:
-            factor = target / r["minutes"]
-            r["out_minutes"], r["minutes"] = target - r["minutes"], target
-            for block in [r["stats"], *r["scenarios"].values()]:
-                for stat in block:
-                    block[stat] *= factor
         for stat in ("PTS", "REB", "AST"):
             key = stat.lower()
-            change = blend([(f["games"], f["without_rate"][key] - f["with_rate"][key]) for f in found_list]) * r["minutes"] * unseen
+            # small samples are pulled toward "no change"
+            change = mean(f["games"] / (f["games"] + 8) * (f["without_rate"][key] - f["with_rate"][key])
+                          for f in found_list) * r["minutes"] * unseen
             old = r["stats"][stat]
             new = max(0.0, old - r["adjustments"][stat]["injury_proxy"] + change)
             r["out_effect"][stat] = change
@@ -505,7 +491,6 @@ BIG_SPREAD = 9.0  # my cut-off for "heavily favored", not a proven number
 
 
 MAJOR_SPREAD = 13.0  # my cut-off for a major mismatch
-SMALL_CUT = 1.5      # most minutes a starter loses when the mismatch is not major
 
 
 def apply_blowout_risk(rows, spread):
@@ -527,17 +512,11 @@ def apply_blowout_risk(rows, spread):
 
     starters = [r for r in rows if r["starter"] and r["minutes"] > trim]
     bench = [r for r in rows if not r["starter"] and r["minutes"] >= 8]
-    chance = blowout_chance(spread)
-    taken = 0.0
     for r in starters:
-        loss = (r.get("base") or {}).get("blowout_loss")
-        own = trim if loss is None else min(4.0, max(0.0, loss) * chance)  # his own habit when we know it
-        own = min(own, r["minutes"], SMALL_CUT if abs(spread) < MAJOR_SPREAD else 4.0)
-        shift(r, -own)
-        r["blowout"], r["blowout_trim"] = True, own
-        taken += own
+        shift(r, -trim)
+        r["blowout"], r["blowout_trim"] = True, trim
     for r in bench:
-        r["blowout_boost"] = min(3.0, taken / len(bench))
+        r["blowout_boost"] = min(3.0, trim * len(starters) / len(bench))
         shift(r, r["blowout_boost"])
     return rows
 

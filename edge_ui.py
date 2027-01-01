@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v79"
+VERSION = "v81"
 NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -213,8 +213,8 @@ def _build(ctx, statuses, restrictions, total=None, spread=None):
         losses.append(model.injury_loss(missing))
     margin = model.expected_margin(game.get('spread'), losses[1], losses[0])
     ctx['closeness'] = {'margin': margin, 'away_loss': losses[0], 'home_loss': losses[1]} if statuses == ctx.get('statuses') else ctx.get('closeness')
-    if margin is not None and game.get('spread') is None:
-        game['spread'] = -margin  # a posted spread already prices who is out, so it is not adjusted again
+    if margin is not None:
+        game['spread'] = -margin
     everyone = ctx.get('back') or {}
     back = {p: n for p, n in everyone.items() if statuses.get(p) in ('returning', 'questionable')}
     limits = {p: model.return_minutes(ctx['hist'], p, n) for p, n in back.items()}
@@ -1423,15 +1423,13 @@ def _defense_card(ctx, r, team_id, opponent_code):
         allowed, rank = found[stat]
         label, color = (('Tough', RED), ('Neutral', AMBER), ('Soft', GREEN))[model.matchup(rank) + 1]
         later = [recent.get(n, {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1] for n in ('L10', 'L5')]
-        whole = (ctx.get('season_ranks') or {}).get(group, {}).get(opponent, {}).get(stat, (None, None))[1]
-        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g lately</small>', place(whole), *map(place, later),
-                     f'<b style="color:{color}">{label} #{rank}</b>'])
+        body.append([f'<b>{stat}</b><br><small>{allowed:.1f}/g</small>', f'<b style="color:{color}">{label} #{rank}</b>', *map(place, later)])
     moves = [f'{s} {100 * (v - 1):+.1f}%' for s, v in (r.get('defense_factors') or {}).items() if s in MAIN[:3] and abs(v - 1) >= .0005]
     _box(f'<b>{cards.logo(opponent_code, 20)} {_safe(opponent_code)} defense vs {role}</b>'
-         + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5', 'Now'], body)
+         + _table(['Stat', 'SZN' if season else 'L10*', 'L10', 'L5'], body)
          + f'<small>Projection change from this: {", ".join(moves) or "none"}.<br>'
-         + 'Now, the color, the projection and the picks go by the last 10 and last 5 games combined. The season is shown to compare. '
-         + ('' if season else '*The full season would not load, so this column is the last 10. ')
+         + ('The projection and picks go by the season column. L10 and L5 show recent form. ' if season
+            else '*The full season would not load, so this column is the last 10. ')
          + 'Rank 1 is toughest, 30 softest.'
          + (f' ESPN exact positions were not available, so this covers all {role}.' if group in ('G', 'F') else '') + '</small>')
 
@@ -1724,7 +1722,7 @@ def _matchups(event, tids, team_rows, opp_logs, league_logs):
             st.dataframe(table, hide_index=True, width="stretch")
         else:
             st.info('No games found for this defense.')
-    st.caption('Rank 1 allows the least, 30 the most. From the last 10 and last 5 games.')
+    st.caption('Rank 1 allows the least, 30 the most. From this season\'s box scores.')
 
 
 def _volume(ctx, team_rows, full_rows):
@@ -2171,7 +2169,7 @@ def _grade_picks(records, day):
                 if r['pick'] == 'Over' and past:
                     why = ', '.join(kind for kind, _ in model.under_reasons(line, past, r['projected_minutes'], margin))
                 elif r['pick'] == 'Under':
-                    why = 'More minutes' if minutes(line) >= r['projected_minutes'] + 3 else 'Hot night'
+                    why = picks.miss_reason({**r, 'result': found, 'minutes': minutes(line)})
             records[key] = {**r, 'actual': actual, 'minutes': minutes(line), 'result': found, 'why': why}
     if changed:
         picks.save(records)
@@ -2222,7 +2220,8 @@ def _record_section(day):
             found = r.get('result') or 'Waiting'
             color = GREEN if found == 'Hit' else RED if found == 'Miss' else AMBER
             got = '—' if r.get('actual') is None else f'{r["actual"]:g}'
-            note = f'<br><small>{_safe(r["why"])}</small>' if r.get('why') else ''
+            why = picks.miss_reason(r)  # also corrects the note on nights graded earlier
+            note = f'<br><small>{_safe(why)}</small>' if why else ''
             body.append([f'{_safe(r["name"])}<br><small>{_safe(r["game"])}</small>', f'{r["pick"]} {r["line"]:g} <small>{r["stat"]}</small>',
                          f'<b style="color:{color}">{got}</b>', f'<b style="color:{color}">{found}</b>{note}'])
         _box(_table(['Player', 'Pick', 'Got', 'Result'], body))

@@ -1,5 +1,5 @@
 """NBA Edge projection engine. Rate-based estimates with explicit heuristic scenario labels."""
-from core import STATS, minutes, blowout_chance
+from core import STATS, minutes
 from statistics import median, stdev
 import math
 
@@ -29,23 +29,16 @@ def _per_minute(rows, key):
 
 
 BLOWOUT_MARGIN = 20  # my cut-off for a game that "turned out to be a blowout"
+BLOWOUT_SPREAD = 9.0  # tonight counts as a likely blowout at this spread
 
 
-def minutes_games(played):
-    """Games the minutes projection learns from. Lopsided games are left out, and tonight's blowout risk is
-    added separately so it is not counted twice. Too few close games: use them all."""
+def minutes_games(played, blowout_night=False):
+    """Games the minutes projection learns from. Lopsided games distort playing time, so they are left out
+    unless tonight looks lopsided too. Too few close games: use them all."""
+    if blowout_night:
+        return played
     close = [g for g in played if (g.get('margin') or 0) < BLOWOUT_MARGIN]
     return close if len(close) >= 5 else played
-
-
-def blowout_habit(played):
-    """(minutes he loses in 20+ point games compared with closer ones, how many such games).
-    None until there are 3 lopsided and 5 closer games. Negative means he plays more in them."""
-    wide = [minutes(g) for g in played if (g.get('margin') or 0) >= BLOWOUT_MARGIN]
-    close = [minutes(g) for g in played if g.get('margin') is not None and g['margin'] < BLOWOUT_MARGIN]
-    if len(wide) < 3 or len(close) < 5:
-        return None, len(wide)
-    return average(close) - average(wide), len(wide)
 
 
 def expected_playing_time(played):
@@ -71,7 +64,7 @@ def steady_points_rate(played, weighted, fallback):
     return volume * (.7 * season + .3 * recent)
 
 
-def baseline(logs, blend=None):
+def baseline(logs, blend=None, blowout_night=False):
     """Weighted season/recent per-minute baseline with sample-aware cold/hot ranges.
 
     Rates: season 40%, last 20 30%, last 10 20%, last 5 10%. Recent windows overlap the season on purpose.
@@ -93,8 +86,7 @@ def baseline(logs, blend=None):
     def rate(rows, key):
         total_mins = sum(minutes(g) for g in rows)
         return sum(float(g.get(key) or 0) for g in rows) / total_mins if total_mins else 0.0
-    usable = minutes_games(played)
-    loss, wide_games = blowout_habit(played)
+    usable = minutes_games(played, blowout_night)
     expected_minutes = expected_playing_time(usable)
     rates = {s: weighted(lambda rows, stat=s: sum(value(g, stat) for g in rows) / sum(minutes(g) for g in rows)) for s in BASE_STATS}
     rates['PTS'] = steady_points_rate(played, weighted, rates['PTS'])
@@ -137,7 +129,7 @@ def baseline(logs, blend=None):
     else:
         cold_factor = hot_factor = 0.0
 
-    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played), 'blowouts_skipped': len(played) - len(usable), 'blowout_loss': loss, 'blowout_games': wide_games,
+    return {'minutes': expected_minutes, 'rates': rates, 'n': len(played), 'blowouts_skipped': len(played) - len(usable),
             'fga': fga_rate * expected_minutes, 'fg3a': fg3a_rate * expected_minutes,
             'fta': fta_rate * expected_minutes, 'two_pa': two_pa,
             'fg_pct': fg_pct, 'fg2_pct': fg2_pct, 'fg3_pct': fg3_pct, 'ft_pct': ft_pct,
@@ -219,12 +211,11 @@ OUT = ('out', 'long-term out', 'not playing')
 
 
 ROTATION = 9
-MOST_TAKEN = 1.5  # minutes; squeezing harder than this left bench players projected too low
 
 
 def rotation_minutes(raw, vacated, caps):
     """Keep each player's usual minutes. Only minutes left by injured players are shared out,
-    at most +8 each. If the rotation adds up to more than 240, the bench gives up the most, a little each."""
+    at most +8 each. If the roster adds up to more than 240, the bench gives up the most."""
     result = {k: min(v, caps.get(k, 48)) for k, v in raw.items()}
     spare = min(vacated, max(0.0, 240 - sum(result.values())))
     room = {k: max(0.0, min(8.0, caps.get(k, 48) - v, max(v, 40) - v)) for k, v in result.items()}
@@ -236,15 +227,12 @@ def rotation_minutes(raw, vacated, caps):
     # Only the regular rotation has to fit in 240. A full roster's averages add up to far more because
     # deep reserves don't all play on the same night, so they keep their usual "if he plays" minutes.
     rotation = sorted(result, key=result.get, reverse=True)[:ROTATION]
-    floor = {k: max(0.0, result[k] - MOST_TAKEN) for k in rotation}
     excess = sum(result[k] for k in rotation) - 240
-    while excess > 1e-9:  # bench players give up more than starters, but nobody more than MOST_TAKEN
-        weights = {k: max(1.0, 36 - result[k]) for k in rotation if result[k] > floor[k] + 1e-9}
-        if not weights:
-            break  # usual minutes often add past 240 because not everyone plays every night
+    while excess > 1e-9:  # bench players give up more than starters; equal players share equally
+        weights = {k: max(1.0, 36 - result[k]) for k in rotation if result[k] > 0}
         total = sum(weights.values())
         for k, weight in weights.items():
-            result[k] -= min(result[k] - floor[k], excess * weight / total)
+            result[k] -= min(result[k], excess * weight / total)
         excess = sum(result[k] for k in rotation) - 240
     return result
 
@@ -263,7 +251,8 @@ def recent_share(players, logs, n=10):
 def project_team(players, logs, statuses=None, restrictions=None, defense=None, spread=None, total=None, blend=None):
     """Project a complete supplied roster. Injury redistribution is a labeled opportunity heuristic."""
     statuses, restrictions, defense = statuses or {}, restrictions or {}, defense or {}
-    bases = {p['id']: baseline(logs.get(p['id'], []), blend) for p in players}
+    lopsided = spread is not None and abs(spread) >= BLOWOUT_SPREAD
+    bases = {p['id']: baseline(logs.get(p['id'], []), blend, lopsided) for p in players}
     active = [p for p in players if statuses.get(p['id'], 'active') not in OUT]
     raw = {p['id']: max(0.0, bases[p['id']]['minutes']) for p in active if bases[p['id']]['n']}
     caps = {p['id']: min(48.0, float(restrictions.get(p['id'], 48))) for p in active}
@@ -279,7 +268,7 @@ def project_team(players, logs, statuses=None, restrictions=None, defense=None, 
     denom = sum(bases[k]['minutes'] for k in normal) or 1
     blow_raw = {k: max(0.0, m - (5.0 if k in starters else -2.0)) for k, m in normal.items()}
     blow = allocate(blow_raw, sum(normal.values()), caps)
-    risk = blowout_chance(spread)
+    risk = min(.45, max(.08, .08 + max(0, abs(spread or 0)-3)*.025)) if spread is not None else None
     result = []
     for p in players:
         k, b = p['id'], bases[p['id']]
