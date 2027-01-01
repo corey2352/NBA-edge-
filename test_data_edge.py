@@ -395,7 +395,7 @@ def test_depth_chart_gives_exact_positions():
     payload = {"depthchart": [{"positions": {
         "pg": {"athletes": [{"id": "5"}, {"id": "7"}]},
         "sg": {"athletes": [{"id": "7"}, {"rank": 2, "athlete": {"$ref": ref}}]}}}]}
-    assert data_edge.parse_depth(payload) == {5: "PG", 7: "SG", 8: "SG"}
+    assert data_edge.parse_depth(payload) == {5: {"PG": 1}, 7: {"PG": 2, "SG": 1}, 8: {"SG": 2}}
     assert data_edge.parse_depth({}) == {}
 
 
@@ -513,9 +513,9 @@ def test_defense_splits_by_exact_position_only_when_nearly_everyone_has_one():
     def line(who, pts):
         return ("F", 99, {"PTS": pts, "REB": 1, "AST": 1, "id": who, "spot": None})
     recent, data = {1: ["a"]}, {"a": ([], [line(7, 20), line(8, 10)])}
-    ranks = shots.position_ranks(recent, data, spots={7: "SF", 8: "PF"})
+    ranks = shots.position_ranks(recent, data, spots={7: {"SF": 1}, 8: {"PF": 1}})
     assert ranks["SF"][1]["PTS"][0] == 20 and ranks["PF"][1]["PTS"][0] == 10 and ranks["F"][1]["PTS"][0] == 30
-    assert "SF" not in shots.position_ranks(recent, data, spots={7: "SF"})
+    assert "SF" not in shots.position_ranks(recent, data, spots={7: {"SF": 1}})
     assert model.position_key(ranks, "SF") == "SF" and model.position_key({}, "SF") == "F"
 
 
@@ -861,3 +861,23 @@ def test_over_defense_reads_recent_ranks_and_main_zone():
     r = {"player": {"id": 7, "position": "G", "team": {"id": 1}}}
     assert edge_ui._over_defense(ctx, r, "PTS", ("pts",)) == ([("L10", -1), ("L5", 1)], ("Paint", -1))
     assert edge_ui._over_defense(ctx, r, "REB", ("reb",)) == ([], None)
+
+
+def test_filling_in_elsewhere_does_not_move_a_player():
+    from data_edge import pick_spot
+    assert pick_spot({"SF": 1, "SG": 2}, "G") == "SG"  # a guard stays a guard
+    assert pick_spot({"SF": 1}, "G") == "SG" and pick_spot({"SG": 1}, "F") == "SF" and pick_spot({"C": 1}, "F") == "PF"
+    assert pick_spot({"SG": 1}, "SF") == "SF" and pick_spot({"SG": 1}, "F", "Brandon Ingram") == "SF"
+    assert pick_spot({"SF": 1, "SG": 2}, "G", "Anthony Black") == "PG"  # set by hand
+    assert pick_spot({"C": 1, "PF": 2}, "F") == "PF"
+    assert pick_spot(None, "G") is None
+
+
+def test_check_list_line_has_what_is_needed_to_look_it_up():
+    import edge_ui
+    ctx = {"tids": [1, 2], "event": {"away_team_abbreviation": "ORL", "home_team_abbreviation": "DET"},
+           "ranks": {"PG": {2: {"REB": (3, 10)}}}, "recent_ranks": {"L10": {"PG": {2: {"REB": (5, 25)}}}}}
+    r = {"player": {"first_name": "Test", "last_name": "Guard", "exact": "PG", "team": {"id": 1, "abbreviation": "ORL"}},
+         "position": "G", "stats": {"REB": 5.3}, "minutes": 32.0}
+    x = edge_ui._check_entry(ctx, "Over", {"r": r, "stat": "REB", "line": 4.5, "chance": .59})
+    assert edge_ui.check_line(x) == "Test Guard (PG, ORL vs DET) Over 4.5 REB | proj 5.3 | 59% | 32 min | DvP SZN #10 L10 #25 L5 —"

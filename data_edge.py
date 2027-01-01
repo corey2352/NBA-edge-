@@ -444,7 +444,7 @@ def final_games(day: str):
 
 
 def parse_depth(payload) -> dict:
-    """{athlete id: PG/SG/SF/PF/C} from a depth chart, taking the spot where he ranks highest."""
+    """{athlete id: {PG/SG/SF/PF/C: his rank there}} from a depth chart."""
     best = {}
     def walk(node):
         if isinstance(node, list):
@@ -459,12 +459,38 @@ def parse_depth(payload) -> dict:
                     found = str(athlete.get("id") or "") or str(athlete.get("$ref", "")).split("?")[0].rsplit("/", 1)[-1]
                     if found.isdigit():
                         rank = entry.get("rank") or index + 1
-                        if int(found) not in best or rank < best[int(found)][0]:
-                            best[int(found)] = (rank, key.upper())
+                        spots = best.setdefault(int(found), {})
+                        spots[key.upper()] = min(rank, spots.get(key.upper(), rank))
             else:
                 walk(value)
     walk(payload)
-    return {pid: spot for pid, (_, spot) in best.items()}
+    return best
+
+
+# Spots set by hand where the depth chart gets him wrong, usually because he is filling in for someone.
+POSITION_FIXES = {"anthony black": "PG", "brandon ingram": "SF"}
+
+
+def pick_spot(spots, listed, name=""):
+    """His one spot. A guard is always PG or SG and a forward always SF or PF, whatever spot he is filling
+    on the depth chart. An exact listed position wins over the chart. None when neither says."""
+    fixed = POSITION_FIXES.get(str(name).strip().lower())
+    if fixed:
+        return fixed
+    letters = str(listed or "").upper()
+    if letters in ("PG", "SG", "SF", "PF", "C"):
+        return letters
+    if not spots:
+        return None
+    order = ("PG", "SG", "SF", "PF", "C")
+    best = min(spots, key=lambda spot: (spots[spot], order.index(spot)))
+    own = ("PG", "SG") if "G" in letters else ("SF", "PF") if "F" in letters else ()
+    if not own:
+        return best
+    fits = [spot for spot in own if spot in spots]
+    if fits:
+        return min(fits, key=lambda spot: (spots[spot], order.index(spot)))
+    return "SG" if own[0] == "PG" else "SF" if order.index(best) < 2 else "PF"  # the nearest spot of his own kind
 
 
 @st.cache_data(ttl=21600, show_spinner=False)

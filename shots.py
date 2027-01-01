@@ -199,12 +199,13 @@ def position_ranks(recent, data, last=None, spots=None):
     positions = {}
     spots = spots or {}
     everyone = [line for found in data.values() if found for _, _, line in found[1]]
-    where = lambda line: spots.get(line.get("id")) or line.get("spot")
+    known = lambda line: spots.get(line.get("id")) or line.get("spot")
+    where = lambda group, line: d.pick_spot(spots.get(line.get("id")), group) or line.get("spot")
     # Exact spots are only used when nearly every player has one; a partial list would make defenses look soft.
-    exact = bool(everyone) and sum(where(line) is not None for line in everyone) >= .85 * len(everyone)
+    exact = bool(everyone) and sum(bool(known(line)) for line in everyone) >= .85 * len(everyone)
     groups = [(g, lambda group, line, g=g: group == g) for g in ("G", "F", "C")]
     if exact:
-        groups += [(spot, lambda group, line, spot=spot: where(line) == spot) for spot in FIVE]  # C is replaced
+        groups += [(spot, lambda group, line, spot=spot: where(group, line) == spot) for spot in FIVE]  # C is replaced
     for team, ids in recent.items():
         used = [i for i in ids if data.get(i)][:last]
         if not used:

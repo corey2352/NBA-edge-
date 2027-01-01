@@ -14,11 +14,11 @@ from core import CT
 from props import fetch_props, MARKETS
 from core import STATS, blowout_chance, minutes, game_started, parse_games, parse_props, name_key
 from engine import OUT
-from data_edge import kalshi_props, depth_positions, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
+from data_edge import kalshi_props, depth_positions, pick_spot, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v84"
-NAV = ['Today', 'Players', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
+VERSION = "v87"
+NAV = ['Today', 'Players', 'Check list', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
 
@@ -312,7 +312,7 @@ def _load(event, today, with_defense=True, finished=None):
         previous = {}  # head-to-head then uses this season only
     exact = depth_positions(tuple(tids))
     for p in players:
-        p['exact'] = exact.get(p['id'])
+        p['exact'] = pick_spot(exact.get(p['id']), p.get('position'), _name(p))
     full, actual, sat = hist, {}, {}
     if finished:  # grading a past game: nothing from that game or later may feed the projection
         hist, actual, sat = model.before_game(hist, players, finished)
@@ -519,6 +519,9 @@ def render(events, today, page):
     if page == 'Favorites':
         _html('<b style="font-size:1.1rem">★ Favorites for the day</b>')
         _favorites_list(events, today)
+        return
+    if page == 'Check list':
+        _check_list(events, today)
         return
     if page == 'Today' and not (st.session_state.get('edge_open_game') and st.session_state.get('edge_picked') in names):
         _slate(events, today)
@@ -969,6 +972,75 @@ def _side_finder(events, today, want):
                 _open(p['id'])
     st.caption('Green helps the over, red helps the under, yellow is neutral. Lines are the ones last loaded, so compare '
                'with your book before betting. Chances are estimates.')
+
+
+def _check_entry(ctx, side, b):
+    """One recommended pick with what is needed to look it up somewhere else."""
+    r, stat = b['r'], b['stat']
+    team_id = (r['player'].get('team') or {}).get('id')
+    opponent_id = next((t for t in ctx['tids'] if t != team_id), None)
+    sides = (ctx['event'].get('away_team_abbreviation'), ctx['event'].get('home_team_abbreviation'))
+    opponent = next((code for code in sides if code != _abbr(r['player'])), '')
+    group = model.position_key(ctx.get('ranks'), r['player'].get('exact') or r['player'].get('position'))
+    def rank(table):
+        found = (table or {}).get(group, {}).get(opponent_id, {}).get(stat)
+        return f'#{found[1]}' if found else '—'
+    recent = ctx.get('recent_ranks') or {}
+    return {'side': side, 'name': _name(r['player']), 'pos': _position(r), 'team': _abbr(r['player']), 'opponent': opponent,
+            'group': group, 'stat': stat, 'line': b['line'], 'projection': r['stats'][stat], 'chance': b['chance'],
+            'minutes': r['minutes'],
+            'ranks': f"SZN {rank(ctx.get('ranks'))} · L10 {rank(recent.get('L10'))} · L5 {rank(recent.get('L5'))}"}
+
+
+def check_line(x):
+    """Plain text for one pick, to copy."""
+    return (f"{x['name']} ({x['pos']}, {x['team']} vs {x['opponent']}) {x['side']} {x['line']:g} {x['stat']} | "
+            f"proj {x['projection']:.1f} | {100 * x['chance']:.0f}% | {x['minutes']:.0f} min | "
+            f"DvP {x['ranks'].replace(' · ', ' ')}")
+
+
+def _check_list(events, today):
+    """Every ⭐ pick on the date in one short list, to research somewhere else."""
+    _box('<b style="font-size:1.1rem">Check list</b><br><small>Every ⭐ pick from every game with its projection. '
+         'Defense rank: #1 is toughest, #30 softest, against his position for that stat.</small>')
+    want = st.segmented_control('Side', ['All', 'Overs', 'Unders'], default='All', key='edge_check_side',
+                                label_visibility='collapsed') or 'All'
+    sides = {'All': ['Over', 'Under'], 'Overs': ['Over'], 'Unders': ['Under']}[want]
+    text, empty, failed = [], [], []
+    for e in events:
+        game = f"{e.get('away_team_abbreviation')} at {e.get('home_team_abbreviation')}"
+        try:
+            with st.spinner(f'Checking {game}'):
+                ctx, _ = _prepare(e, today)
+                found, saved = [], []
+                for side in sides:
+                    saved, ranked = _side_rows(ctx, ctx['rows'], side)
+                    found += [_check_entry(ctx, side, b) for b in ranked if b['passes']]
+        except Exception as exc:
+            failed.append(f'{game} ({type(exc).__name__})')
+            continue
+        if not saved:
+            empty.append(game)
+            continue
+        _html(f'<div style="margin-top:8px"><b>{_safe(game)}</b></div>')
+        if not found:
+            st.caption('Nothing passes every check.')
+            continue
+        text.append(game)
+        for x in found:
+            color = GREEN if x['side'] == 'Over' else RED
+            _box(f'<b>{_safe(x["name"])}</b> <small>{_safe(x["pos"])} · {_safe(x["team"])}</small><br>'
+                 f'<b style="color:{color};font-size:1.1rem">{x["side"]} {x["line"]:g} {x["stat"]}</b> · '
+                 f'<b>proj {x["projection"]:.1f}</b><br><small>{100 * x["chance"]:.0f}% · {x["minutes"]:.0f} min<br>'
+                 f'{_safe(x["opponent"])} vs {_safe(x["group"])}: {x["ranks"]}</small>')
+            text.append(check_line(x))
+    if text:
+        st.caption('Copy the whole list with the copy button at the top right of the box.')
+        st.code('\n'.join(text), language=None, wrap_lines=True)
+    if empty:
+        st.caption(f"No lines loaded for: {', '.join(empty)}. Open ☰ → Players → ⭐ Passes every check to load them.")
+    if failed:
+        st.caption(f"Could not load: {', '.join(failed)}.")
 
 
 def kalshi_pick(history, projection, offers, side, target):
