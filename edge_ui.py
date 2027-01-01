@@ -17,7 +17,7 @@ from engine import OUT
 from data_edge import kalshi_props, depth_positions, pick_spot, final_games, live_scores, team_pace, todays_starters, game_starters, injury_report, teams, roster, logs, ProviderError, clear_provider_cache
 from engine import project_team, baseline
 
-VERSION = "v90"
+VERSION = "v91"
 NAV = ['Today', 'Players', 'Check list', 'Best spots', 'Favorites', 'Matchups', 'Injuries', 'Scenarios', 'Results', 'Settings', 'Slip checker']
 MAIN = ('PTS', 'REB', 'AST', 'PRA')
 GREEN, RED, AMBER, BLUE, MUTED = '#2ee66b', '#ff4d5e', '#f5c518', '#3b9bff', '#8fa3c4'
@@ -437,6 +437,52 @@ def _card_picks(event, ctx):
     return f'<div style="margin-top:8px"><b style="font-size:.85rem">Best Players</b>{out}</div>'
 
 
+HIGH_TOTAL, LOW_TOTAL = 232, 222  # my cut-offs for a high or low game total
+
+
+def best_for(ctx):
+    """(headline, reasons): what kind of pick this game suits, from blowout risk, total and pace."""
+    game, rows = ctx.get('game') or {}, ctx.get('rows') or []
+    spread, total = game.get('spread'), game.get('total')
+    paces = [(ctx.get('pace') or {}).get(t) for t in ctx['tids']]
+    pace = sum(paces) / len(paces) if paces and all(paces) else None
+    reasons, score = [], 0
+    if total is not None:
+        level = 1 if total >= HIGH_TOTAL else -1 if total <= LOW_TOTAL else 0
+        score += level
+        reasons.append(f'{("Low", "Average", "High")[level + 1]} total {total:g}')
+    if pace is not None:
+        level = 1 if pace >= model.FAST_PACE else -1 if pace <= model.SLOW_PACE else 0
+        score += level
+        reasons.append(f'{("Slow", "Average", "Fast")[level + 1]} pace {pace:.0f}')
+    if any(r.get('no_over') for r in rows) or (spread is not None and abs(spread) >= model.MAJOR_SPREAD):
+        return 'Starter unders and bench overs', ['Heavy favorite: starters may sit'] + reasons
+    if spread is not None and abs(spread) >= model.BIG_SPREAD:
+        return 'Starter unders', [f'Blowout risk, spread {abs(spread):g}'] + reasons
+    if spread is not None:
+        score += abs(spread) <= 5
+        reasons.insert(0, f'{"Close game" if abs(spread) <= 5 else "Could pull away"}, spread {abs(spread):g}')
+    if total is None and pace is None:
+        return 'Not enough information yet', reasons
+    headline = ('Starter overs' if score >= 2 else 'Leans starter overs' if score == 1 else
+                'Starter unders' if score <= -2 else 'Leans starter unders' if score == -1 else 'No clear edge')
+    return headline, reasons
+
+
+def _best_for_html(ctx):
+    headline, reasons = best_for(ctx)
+    color = GREEN if headline.endswith('overs') and 'unders' not in headline else RED if 'unders' in headline else AMBER
+    found = [x for x in matchup_spots(ctx) if any(starter for _, starter in x['players'])]
+    lines = ''
+    for kind, label, part_color in (('good', 'Soft', GREEN), ('bad', 'Tough', RED)):
+        part = sorted((x for x in found if x['kind'] == kind), key=lambda x: x['average'], reverse=kind == 'good')
+        names = ' · '.join(f'{_safe(next(n for n, starter in x["players"] if starter))} {SPOT_STATS[x["stat"]]}' for x in part[:3])
+        lines += f'<br><b style="color:{part_color}">{label} starter matchups ({len(part)}):</b> {names or "none"}'
+    return (f'<div style="border-top:1px solid #2b3d66;margin-top:8px;padding-top:8px;text-align:center">'
+            f'<small>BEST FOR</small><br><b style="color:{color};font-size:1.15rem">{headline}</b><br>'
+            f'<small>{_safe(" · ".join(reasons))}</small></div><div style="padding-top:6px;font-size:.8rem">{lines[4:]}</div>')
+
+
 def _slate_card(event, game, scores, ctx=None):
     start, spread, total = game.get('start'), game.get('spread'), game.get('total')
     home, away = event.get('home_team_abbreviation'), event.get('away_team_abbreviation')
@@ -463,6 +509,8 @@ def _slate_card(event, game, scores, ctx=None):
             + side(home, 'home') + '</div>')
     if ctx is None:
         return html + '<div style="text-align:center;padding-top:6px"><small>Loading game analysis…</small></div>'
+    if ctx and not game_started(event):
+        html += _best_for_html(ctx)
     return html
 
 
@@ -478,6 +526,17 @@ def _slate(events, today):
     scores = _scores(today)
     _save_slate(events, today)
     waiting = []
+    with st.expander('What to check in PickFinder'):
+        st.markdown('''**For an over**, look for all of these:
+1. Defense vs position: season, L10 and L5 not red or orange
+2. Shooting: his biggest zone not red or orange (points only)
+3. Hit rate: at least 60% over your number for L10 and the season
+4. Minutes: steady or rising in his last 5
+5. Injuries: nobody returning who takes his minutes or shots
+
+**For an under**, want the opposite on 1 to 3, steady or falling minutes, and no key teammate out.
+
+This is a checklist, not a proven winner.''')
     for event in events:
         day = datetime.fromisoformat(event['commence_time'].replace('Z', '+00:00')).astimezone(CT).date()
         game = (parse_games([event], day) or [{}])[0]

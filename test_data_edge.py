@@ -917,3 +917,16 @@ def test_shot_chart_covers_every_game_and_shows_share_of_makes(monkeypatch):
     assert share["At rim"] == 67 and share["Above break 3"] == 33 and zones[0]["Attempts/game"] == 2.0
     svg = base64.b64decode(player.court(zones, {}).split("base64,")[1].split('"')[0]).decode()
     assert "67% of makes" in svg
+
+
+def test_game_card_says_what_the_game_is_best_for():
+    import edge_ui
+    def ctx(spread, total, pace, **row):
+        return {"tids": [1, 2], "game": {"spread": spread, "total": total}, "pace": {1: pace, 2: pace}, "rows": [row]}
+    assert edge_ui.best_for(ctx(-2, 238, 102))[0] == "Starter overs"
+    assert edge_ui.best_for(ctx(-7, 215, 96))[0] == "Starter unders"
+    assert edge_ui.best_for(ctx(-7, 227, 99.5))[0] == "No clear edge"
+    assert edge_ui.best_for(ctx(-10, 238, 102))[0] == "Starter unders"
+    assert edge_ui.best_for(ctx(-14, 238, 102))[0] == "Starter unders and bench overs"
+    assert edge_ui.best_for(ctx(-12.5, 218, 99, no_over=True))[0] == "Starter unders and bench overs"
+    assert edge_ui.best_for(ctx(None, None, None))[0] == "Not enough information yet"
